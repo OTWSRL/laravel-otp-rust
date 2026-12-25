@@ -1,6 +1,6 @@
 """What is used once is used once, whoever sends it at the same moment.
 
-    python3 -I tests/races.py sqlite|postgres|mysql|mariadb
+    python3 -I tests/races.py sqlite|postgres|mysql|mariadb [words of a scenario ...]
 
 Two copies of the example site run on one database (tests/races.sh starts them). Each round sets a
 person up, sends the same thing several times at once over both copies, each from a browser of its
@@ -146,6 +146,21 @@ def mailed(email):
     return [re.search(r"\b\d{6}\b", line["text"]).group(0) for line in lines
             if line["to"] == email and re.search(r"code( is|$)", line.get("subject", "") + line["text"][:12])
             and re.search(r"\b\d{6}\b", line["text"])]
+
+
+def options(browser, path):
+    """What the page at `path` was given."""
+    page = browser.send(path)[2]
+    data = json.loads(re.search(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', page, re.S).group(1))
+
+    return data["props"].get("options") or data["props"]
+
+
+def saves(browser, path, seen, **changes):
+    """Saves the form at `path` as `seen` has it, but for `changes`."""
+    form = {f"values[{name}]": value or "" for name, value in (seen["values"] | changes).items()}
+
+    return browser.send(path, form | {"seen": seen["seen"], "password": json.dumps(PASSWORD)}, method="PUT")[0]
 
 
 def at_once(works):
@@ -366,12 +381,8 @@ def fewer_days_and_a_sign_in(rounds):
         email, user = CROWD.person()
         _, _, backups = with_an_app(email)
         others = waiting(email, 4)
-        page = admin.send(SETTINGS)[2]
-        options = json.loads(re.search(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', page, re.S).group(1))
-        options = options["props"]["options"]
-        form = {f"values[{name}]": value for name, value in options["values"].items()}
-        form |= {"seen": options["seen"], "values[remember_days]": "7", "password": json.dumps(PASSWORD)}
-        answers = at_once([lambda: admin.send(SETTINGS, form, method="PUT")[0]] + [
+        seen = options(admin, SETTINGS)
+        answers = at_once([lambda: saves(admin, SETTINGS, seen, remember_days="7")] + [
             lambda other=other, code=code: other.send("/admin/login/code", {"way": "backup", "code": code, "trust": "1"})[0]
             for other, code in zip(others, backups)
         ])
@@ -383,11 +394,11 @@ def fewer_days_and_a_sign_in(rounds):
     sql("update otp_settings set choices = '{}'")
 
 
-def hold_the_settings(seconds):
-    """The one lock of this package, held from outside, so that what waits for it waits in an order that is known."""
+def hold(rows, seconds):
+    """Rows held from outside, so that what waits for them waits in an order that is known."""
     sleep = f"select pg_sleep({seconds})" if DATABASE == "postgres" else f"select sleep({seconds})"
     held = subprocess.Popen(
-        CLIENTS[DATABASE] + [f"begin; select id from otp_settings where id = 1 for update; {sleep}; commit"],
+        CLIENTS[DATABASE] + [f"begin; select 1 from {rows} for update; {sleep}; commit"],
         stdout=subprocess.DEVNULL,
     )
     time.sleep(0.7)
@@ -395,12 +406,14 @@ def hold_the_settings(seconds):
     return held
 
 
-def in_order(first, second):
-    """Both wait for the settings, `first` in front of `second`, and what each gave."""
-    held = hold_the_settings(4)
+def in_order(first, second, rows="otp_settings where id = 1"):
+    """What each gave of two that find `rows` held, `first` in front of `second`. The settings are what most
+    changes wait for."""
+    # Less than the three seconds a change of a package's has behind the admin's lock.
+    held = hold(rows, 2.8)
     with concurrent.futures.ThreadPoolExecutor(2) as crowd:
         one_ = crowd.submit(first)
-        time.sleep(1.2)
+        time.sleep(0.9)
         two = crowd.submit(second)
         answers = one_.result(), two.result()
     held.wait()
@@ -461,6 +474,99 @@ def a_way_beside_what_takes_all_away(rounds):
               f"{methods} ways and {backups} backup codes, round {nth}: {answers}")
 
 
+def a_deletion_that_is_not_kept_yet(rounds):
+    """Two people are deleted together, and it hangs at the second: what the first does until it is kept is written
+    behind it, or not at all."""
+    admin = Browser(1)
+    admin.sign_in("ada-chromium@example.test")
+    for _ in range(rounds):
+        email, user = CROWD.person()
+        _, second = CROWD.person()
+        browser, _, _ = with_an_app(email)
+        other = waiting(email, 1)[0]
+        sql(f"insert into otp_people (user_id) values ({second})")
+        # The next wrong code is one its owner is told of.
+        at = "now()" if DATABASE == "postgres" else "utc_timestamp()"
+        sql(f"insert into otp_tries (user_id, browser, wrong, last_at) values ({user}, '', 4, {at} - interval '5' minute)")
+        sleep = "select pg_sleep(5)" if DATABASE == "postgres" else "select sleep(5)"
+        held = subprocess.Popen(
+            CLIENTS[DATABASE] + [f"begin; update otp_people set changes = 5 where user_id = {second}; {sleep}; commit"],
+            stdout=subprocess.DEVNULL,
+        )
+        time.sleep(0.7)
+        deletes = [("action", "delete"), ("ids[]", str(user)), ("ids[]", str(second))]
+        answers = at_once([
+            lambda: admin.send("/admin/users/bulk", deletes)[0],
+            lambda: time.sleep(1.5) or browser.press("start_app")[0],
+            lambda: time.sleep(1.5) or browser.press("start", way="email")[0],
+            lambda: time.sleep(1.5) or other.type_code("app", "000000")[0],
+        ])
+        held.wait()
+        check(one(f"select count(*) from accounts where id in ({user}, {second})") == 0, f"both are gone: {answers}")
+        # A number and nothing else may be left of the wrong codes, and goes with the old ones.
+        for table in set(TABLES) - {"otp_tries"}:
+            left = one(f"select count(*) from {table} where user_id in ({user}, {second})")
+            check(left == 0, f"{left} rows of {table} are left of somebody who is gone: {answers}")
+
+
+def the_last_way_beside_the_rule_that_needs_it(rounds):
+    """Somebody takes their last way away while a role of theirs is named: they were asked whether it may go before
+    the rule was there."""
+    admin = Browser(1)
+    admin.sign_in("ada-chromium@example.test")
+    for _ in range(rounds):
+        email, user = CROWD.person()
+        browser, _, _ = with_an_app(email)
+        role = sql(f"select role_id from model_has_roles where model_id = {user}")[0]
+        seen = options(admin, SETTINGS)
+        answers = in_order(
+            lambda: saves(admin, SETTINGS, seen, roles=role),
+            lambda: browser.press("remove", way="app")[0],
+        )
+        methods = one(f"select count(*) from otp_methods where user_id = {user}")
+        check((answers[0] in (302, 303), answers[1], methods) == (True, 422, 1),
+              f"{methods} ways are left to somebody whose role was named: {answers}")
+        sql("update otp_settings set choices = '{}'")
+
+
+def a_first_code_beside_another_address(rounds):
+    """The first code comes back from an address, or a set-up is confirmed with one, at the moment a manager gives the
+    person another address: the one before isn't theirs again, whichever is first."""
+    admin = Browser(1)
+    admin.sign_in("ada-chromium@example.test")
+    for nth in range(rounds):
+        email, user = CROWD.person()
+        # The person waits for the settings, and the manager's change for nothing; or both for the code that was sent,
+        # each with what it holds by then.
+        behind = nth % 2 == 0
+        at_the_code = nth % 8 > 3 and not behind
+        sets_up = nth % 4 > 1
+        if sets_up:
+            browser = Browser(0)
+            browser.sign_in(email)
+            _, answer = browser.press("start", way="email")
+            confirm = brings(answer, "confirm")
+        else:
+            role = sql(f"select role_id from model_has_roles where model_id = {user}")[0]
+            sql(f"""update otp_settings set choices = '{{"roles": "{role}"}}'""")
+            browser = waiting(email, 1)[0]
+        code = mailed(email)[-1]
+        path = f"/admin/users/{user}/edit"
+        seen = options(admin, path)
+        does = [
+            lambda: browser.press("confirm", code=code, **confirm)[0] if sets_up else browser.type_code("email", code)[0],
+            lambda: saves(admin, path, seen, email=f"new-{email}"),
+        ]
+        if at_the_code:
+            answers = in_order(*does, rows=f"otp_codes where user_id = {user}")
+        else:
+            answers = in_order(*does) if behind else at_once(does)
+        noted = sql(f"select coalesce(address, '-') from otp_people where user_id = {user}")
+        check(max(answers) < 500 and noted == ["-"], f"codes go to {noted}, round {nth}: {answers}")
+        check(sets_up or not (behind and browser.inside()), "a code that went to the address before signed somebody in")
+        sql("update otp_settings set choices = '{}'")
+
+
 ROUNDS = [
     ("a code of an app, five times at once", a_code_of_an_app, 5),
     ("a backup code, five times at once", a_backup_code, 5),
@@ -477,8 +583,15 @@ if DATABASE != "sqlite":
     ROUNDS += [
         ("somebody is deleted, and what they do meanwhile", somebody_who_is_deleted, 4),
         ("a way turned on behind what takes all away", a_way_beside_what_takes_all_away, 4),
+        ("what somebody does whose deletion isn't kept yet", a_deletion_that_is_not_kept_yet, 2),
+        ("a last way beside the rule that needs it", the_last_way_beside_the_rule_that_needs_it, 3),
+        ("a first code beside another address", a_first_code_beside_another_address, 8),
     ]
+# Words of the names of some, for a run of those alone.
+ONLY = sys.argv[2:]
 for name, work, rounds in ROUNDS:
+    if ONLY and not any(word in name for word in ONLY):
+        continue
     before = len(FAILED)
     work(rounds)
     print(f"{DATABASE}: {name}, {rounds} rounds: {'ok' if len(FAILED) == before else 'WRONG'}", flush=True)

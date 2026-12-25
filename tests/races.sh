@@ -1,7 +1,7 @@
 #!/bin/sh
 # What two copies of the application do at the same moment, on one database:
 #
-#   ./tests/races.sh sqlite|postgres|mysql|mariadb
+#   ./tests/races.sh sqlite|postgres|mysql|mariadb [words of a scenario ...]
 #
 # It prepares the example site (e2e/serve.sh prepare), starts two copies of it on 127.0.0.1:8981
 # and 8982, runs tests/races.py against both, and stops the two it started. Everything it makes is
@@ -9,7 +9,8 @@
 set -eu
 unset CDPATH
 cd "$(dirname "$0")/.."
-database="${1:?usage: ./tests/races.sh sqlite|postgres|mysql|mariadb}"
+database="${1:?usage: ./tests/races.sh sqlite|postgres|mysql|mariadb [words of a scenario ...]}"
+shift
 for port in 8981 8982; do
     if [ -n "$(lsof -nP -iTCP:$port -sTCP:LISTEN -t 2>/dev/null || true)" ]; then
         echo "Something listens on 127.0.0.1:$port already. This test starts its own copies there: stop that first." >&2
@@ -19,7 +20,7 @@ done
 # The test accounts' password: it exists only in the throwaway database.
 E2E_PASSWORD=$(sed -n "s/^export const PASSWORD = '\(.*\)';$/\1/p" playwright.config.ts)
 export E2E_PASSWORD
-E2E_DATABASE="$database" E2E_CROWD=70 ./e2e/serve.sh prepare > target/races-prepare.log 2>&1 || {
+E2E_DATABASE="$database" E2E_CROWD=100 ./e2e/serve.sh prepare > target/races-prepare.log 2>&1 || {
     cat target/races-prepare.log >&2
     exit 1
 }
@@ -53,7 +54,7 @@ for pid in $pids; do
     port=$((port + 1))
 done
 status=0
-python3 -I tests/races.py "$database" || status=$?
+python3 -I tests/races.py "$database" "$@" || status=$?
 # An answer that was an error is one the log explains.
 if grep -hE ' ERROR ' target/races-8981.log target/races-8982.log; then
     echo "The copies logged the errors above on $database." >&2

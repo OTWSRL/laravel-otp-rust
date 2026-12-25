@@ -353,6 +353,37 @@ impl Channel for Pager {
     }
 }
 
+/// A channel that sends to the account's own address, in a form of its service's.
+pub struct Chat(pub World);
+
+impl Channel for Chat {
+    fn id(&self) -> &str {
+        "chat"
+    }
+
+    fn label(&self) -> &str {
+        "Chat"
+    }
+
+    fn address(&self, typed: &str) -> Result<String, String> {
+        let (name, _) = typed.split_once('@').ok_or("That is no address.")?;
+
+        Ok(format!("{name}@chat.example.net"))
+    }
+
+    async fn send(&self, to: &str, message: &Message) -> laravel::Result<()> {
+        self.0.state().arrived.push(Arrived {
+            by: "chat",
+            to: to.to_owned(),
+            subject: format!("{:?}", message.purpose()),
+            text: message.text(),
+            private: false,
+        });
+
+        Ok(())
+    }
+}
+
 // ── The application ─────────────────────────────────────────────────────────────────────────
 
 /// The database the tests run on: SQLite in memory, or the server that `OTP_TEST_DATABASE_URL`

@@ -101,10 +101,14 @@ proved last, until a code proves the new one: on their Profile the person presse
 that passed the second step. Otherwise whoever has somebody's password could sign in on a page of the application's that
 asks for no code, give the account an address of their own, and have the code sent there.
 
-- **When a manager gives somebody an address** on the Users screen, codes go there from then on, and the address before is
-  told. Whoever may do that could reset the person as well. A reset does the same.
+- **When a manager gives somebody an address** on the Users screen, codes go there from then on. Whoever may do that
+  could reset the person as well. A code that was sent to the address before is none any more, and a set-up that was begun
+  with it can't be finished. The address before is told, unless a manager typed that one too and no code ever came back
+  from it. After a reset, too, codes go to the address of the account.
 - **Somebody whose role must use a code** and who never typed one has proved nothing yet. Their address is noted when the
-  role is named on the settings screen, and when it is changed through the application's model.
+  settings that name the role are saved, and when it is changed through the application's model.
+- **Another channel that sends to the account** ([it has no field of its own](#a-channel-of-your-own)) sends to the same
+  address. Its codes prove nothing about the person's mail: only one that was sent by email does.
 - **An address that is no address** opens nothing. Whoever needs a code and has an account without one stays outside until
   a manager gives them an address.
 - **While the password is enough** for somebody, their address is theirs to change, and nothing is held on to.
@@ -152,12 +156,17 @@ Each save asks for the password of whoever saves: these settings decide how ever
 changed which ways may be used and which roles must use a code.
 
 **Naming a role can't lock everyone out.** Whoever names a role they hold needs a way of their own that works with the
-settings they are saving, so there is one person who can take it back. For the same reason nobody turns off every way they
-set up themselves. Email has to stay on while a role is named.
+settings they are saving, so there is one person who can take it back. For the same reason nobody turns off the last way
+of their own that works. Email has to stay on while a role is named.
+
+It holds for that moment. Everybody else with that role gets their codes by email, so if the one with a way of their own is
+reset, moved to another role or deleted later, all of them wait for the mail service whenever it is out of order. Let more
+than one person who manages users set up an app, and see [below](#somebody-who-cant-get-in) for the way in when nobody can.
 
 **Turning a way off takes nobody's second step away.** Whoever set it up signs in with another way of theirs, with a code
-by email, or with a backup code; the page says which of them there is. Whoever has none of them is let in by a reset. The
-same holds for a channel that says it can't send, that can't be asked, or that was taken out of the application.
+by email, or with a backup code; the page says which of them there is, and their Profile that the way is turned off for
+everybody. Nobody is sent a mail about it. Whoever has none of them is let in by a reset. The same holds for a channel
+that says it can't send, that can't be asked, or that was taken out of the application.
 
 **The password alone is enough** in two cases, and in no other: for somebody who set nothing up and whose roles need no
 code; and for somebody who set nothing up, whose role needs one, on a site that certainly sends no mail. The log says
@@ -174,12 +183,16 @@ statement that reads a person's ways, so a sign-in costs one statement and not t
   backup codes and remembered browsers away, and tells them by email. A code by email counts again after it, also
   [after a lost password](#after-a-lost-password).
 - **On the server,** for one person: `cargo run -- otp:reset <id or email address>`. It does the same, for everybody in
-  the users table, also for those the application leaves out of the admin's Users screen. It says when their codes went to
-  another address than their account's: ask them which one is theirs before you go on.
+  the users table, also for those the application leaves out of the admin's Users screen. When their codes go to another
+  address than their account's, it changes nothing, shows both and ends with 1: whoever has their password may have typed
+  the one the account has now. Ask them which one is theirs, some other way than by either address. If it is the
+  account's, add `--to-the-account`; if it isn't, put theirs back first. It says when the mail that tells them couldn't
+  be sent.
 - **Nobody can:** set `OTP_DISABLED=true` in the environment and restart. Nobody is asked for a code while it is set,
   the log says so at each start, and nothing anybody set up is lost. Remove it when the settings are mended.
 
-Somebody whose role must use a code gets their codes by email after a reset.
+Somebody whose role must use a code gets their codes by email after a reset, so a reset doesn't let them in while no mail
+arrives.
 
 ## A channel of your own
 
@@ -274,18 +287,19 @@ wait.
 
 Seven tables: `otp_settings`, `otp_methods` (which ways, an app's secret encrypted with `APP_KEY`, an address somebody
 named for a channel), `otp_backup_codes`, `otp_codes`, `otp_browsers`, `otp_people` (the address of the account that a code
-proved, how many changes were made this hour, when they were told of wrong codes) and `otp_tries` (wrong codes in a row).
-Each names people by the user's key alone; the two addresses are there to be read, so they belong to what is told when
-somebody asks what is stored about them. Codes, backup codes and browsers are there as hashes only; the hash of a code is
+proved, whether a manager typed the one it has, how many changes were made this hour, when they were told of wrong codes)
+and `otp_tries` (wrong codes in a row). Each names people by the user's key alone; the two addresses are there to be read,
+so they belong to what is told when somebody asks what is stored about them. Codes, backup codes and browsers are there as hashes only; the hash of a code is
 made with `APP_KEY`, so a copy of the database alone doesn't give a six-digit code away. What was sent is kept for a day,
 for the limits.
 
 Deleting a user takes their rows along, in the same transaction, when the application deletes them as a model (`delete()`,
-`destroy()`), as the Users screen does. A mass deletion through the query builder tells nobody, as in Laravel: run
+`destroy()`), as the Users screen does. What they do at that same moment is written before it and removed, or not written;
+only a count of wrong codes, their key and a number, can stay for up to 30 days. A mass deletion through the query builder tells nobody, as in Laravel: run
 `otp:reset <id>` for those, which also works for an id that is gone.
 
 Changes hold their locks in one order: what the admin holds for a change to a user, then the one row of `otp_settings`,
-then the rows of the person. A code is used by an update that only one of two requests can make.
+then the person's row in `otp_people`, then their other rows. A change to an address begins at `otp_people`. A code is used by an update that only one of two requests can make.
 
 ## What it costs
 

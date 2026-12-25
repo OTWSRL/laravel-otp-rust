@@ -11,12 +11,12 @@ use laravel::db::{self, IntoUpdates, Values, col, values};
 use laravel::event::Event;
 use laravel::model::Updated;
 use laravel::time::{Timestamp, ToSpan};
-use otwdesign_admin::{AdminUser, EmailChangedByManager, Person};
+use otwdesign_admin::{AdminUser, EmailChangedByManager, Person, change_within};
 
 use crate::channel::Channel;
 use crate::email::{self, Change, Email};
 use crate::store::{self, now};
-use crate::{engine, secrets};
+use crate::{engine, secrets, sent};
 
 pub(crate) const TABLE: &str = "otp_people";
 
@@ -36,6 +36,14 @@ async fn write(new: Values, updates: impl IntoUpdates + Send) -> laravel::Result
     Ok(())
 }
 
+/// Takes the person's row until the transaction ends, and makes it when there is none.
+///
+/// Of a person's rows it is the first a change takes, behind that of the settings or without it: a change of the
+/// application's own to their address has it already when the admin says who made it.
+pub(crate) async fn hold(user: i64) -> laravel::Result<()> {
+    write(values! { user_id: user }, ["user_id"]).await
+}
+
 /// Notes that a code that went to `address` came back.
 pub(crate) async fn proved(user: i64, address: &str) -> laravel::Result<()> {
     write(
@@ -51,9 +59,12 @@ pub(crate) async fn ask_again(user: i64) -> laravel::Result<()> {
 }
 
 /// Notes a set-up that begins, and names it. One that was begun before can't be finished any more.
-pub(crate) async fn begins(user: i64) -> laravel::Result<String> {
-    let name = secrets::mark()?;
-    write(values! { user_id: user, begun: &name }, ["begun"]).await?;
+pub(crate) async fn begins(person: &Person) -> laravel::Result<String> {
+    let (user, name) = (engine::key(person)?, secrets::mark()?);
+    let begun = values! { user_id: user, begun: &name };
+    if store::note(person, write(begun, ["begun"])).await?.is_none() {
+        laravel::abort!(404);
+    }
 
     Ok(name)
 }
@@ -101,15 +112,19 @@ pub(crate) async fn may_change(user: i64) -> laravel::Result<bool> {
 
 /// Whether it is time to tell them of wrong codes, asked once a day at most: of two requests that
 /// ask at once, one is told yes.
-pub(crate) async fn is_told(user: i64) -> laravel::Result<bool> {
-    let now = now();
-    db::table(TABLE).insert_or_ignore(values! { user_id: user }).await?;
-    let told = row(user)
-        .filter(col("told_at").is_null() | col("told_at").le(now - TOLD_EVERY.hours()))
-        .update(values! { told_at: now })
-        .await?;
+pub(crate) async fn is_told(person: &Person) -> laravel::Result<bool> {
+    let user = engine::key(person)?;
+    let told = store::note(person, async move {
+        let now = now();
+        db::table(TABLE).insert_or_ignore(values! { user_id: user }).await?;
 
-    Ok(told == 1)
+        row(user)
+            .filter(col("told_at").is_null() | col("told_at").le(now - TOLD_EVERY.hours()))
+            .update(values! { told_at: now })
+            .await
+    });
+
+    Ok(told.await? == Some(1))
 }
 
 /// Where the notices about their sign-in go: to the address a code proved, when it is another than
@@ -159,36 +174,64 @@ pub(crate) async fn mark(user: i64) -> laravel::Result<String> {
 /// Notes the address of everybody who holds one of `roles`, where none is noted yet: a role was named that
 /// must use a code. Nobody has proved an address by then, and the one they have today is a better guess
 /// than whatever it is changed to before their first code.
-pub(crate) async fn note_addresses<U: AdminUser>(roles: &[String]) -> laravel::Result<()> {
+///
+/// It is done once the rule is kept, a page of them at a time and each page in a change of its own: a rule that
+/// was refused notes nobody, and one for many people holds up nobody. From the moment it is kept a change
+/// through the model is noted as it happens ([`address_changed`]).
+pub(crate) async fn note_addresses<U: AdminUser>(roles: Vec<String>) -> laravel::Result<()> {
+    /// How often a page is tried: the application may change the addresses of several people at once, in
+    /// another order, and the database ends one of two changes that wait for each other.
+    const TRIES: usize = 3;
+
+    if roles.is_empty() {
+        return Ok(());
+    }
+    let (mut after, mut tried) = (None::<String>, 0);
+    loop {
+        let (named, from) = (roles.clone(), after.clone());
+        let page = change_within(
+            store::A_CHANGE_TAKES,
+            async move { note_a_page::<U>(&named, from).await },
+        );
+        match page.await {
+            Ok(None) => return Ok(()),
+            Ok(next) => (after, tried) = (next, 0),
+            Err(error) if tried + 1 == TRIES => return Err(error),
+            Err(_) => tried += 1,
+        }
+    }
+}
+
+/// The same for the people of one page, those behind the one with the key `after`. Gives the key of the last
+/// when there may be more.
+async fn note_a_page<U: AdminUser>(roles: &[String], after: Option<String>) -> laravel::Result<Option<String>> {
     /// How many people are read and written at a time.
     const PAGE: u64 = 500;
 
-    let mut after: Option<String> = None;
-    loop {
-        let page = Person::holding::<U>(roles, after.as_deref(), PAGE).await?;
-        let Some(last) = page.last() else {
-            return Ok(());
-        };
-        after = Some(last.id().to_owned());
-        let keys: Vec<i64> = page.iter().map(engine::key).collect::<laravel::Result<_>>()?;
-        let noted: Vec<i64> = db::table(TABLE)
-            .filter(col("user_id").is_in(keys.clone()) & col("address").is_not_null())
-            .use_write_connection()
-            .pluck("user_id")
-            .await?;
-        let new: Vec<Values> = keys
-            .iter()
-            .zip(&page)
-            .filter(|(user, _)| !noted.contains(user))
-            .map(|(user, person)| values! { user_id: *user, address: person.email() })
-            .collect();
-        if !new.is_empty() {
-            db::table(TABLE).upsert(new, ["user_id"], ["address"]).await?;
-        }
-        if (page.len() as u64) < PAGE {
-            return Ok(());
-        }
+    // Behind it nobody of the page is deleted without this being removed as well.
+    store::hold_unread().await?;
+    let page = Person::holding::<U>(roles, after.as_deref(), PAGE).await?;
+    let Some(last) = page.last() else {
+        return Ok(None);
+    };
+    let last = (page.len() as u64 == PAGE).then(|| last.id().to_owned());
+    let keys: Vec<i64> = page.iter().map(engine::key).collect::<laravel::Result<_>>()?;
+    let noted: Vec<i64> = db::table(TABLE)
+        .filter(col("user_id").is_in(keys.clone()) & col("address").is_not_null())
+        .use_write_connection()
+        .pluck("user_id")
+        .await?;
+    let new: Vec<Values> = keys
+        .iter()
+        .zip(&page)
+        .filter(|(user, _)| !noted.contains(user))
+        .map(|(user, person)| values! { user_id: *user, address: person.email() })
+        .collect();
+    if !new.is_empty() {
+        db::table(TABLE).upsert(new, ["user_id"], ["address"]).await?;
     }
+
+    Ok(last)
 }
 
 /// Forgets the address that was noted of somebody who signs in with their password alone, once their
@@ -199,7 +242,7 @@ pub(crate) async fn needs_none(person: &Person, state: &store::State) -> laravel
         return Ok(());
     }
     row(engine::key(person)?)
-        .update(values! { address: None::<String>, reached: false })
+        .update(values! { address: None::<String>, reached: false, given: false })
         .await?;
 
     Ok(())
@@ -233,7 +276,11 @@ pub(crate) async fn address_changed<U: AdminUser>(event: Event<Updated<U>>) -> l
     let person = Person::of(&event.model).await?;
     let user = engine::key(&person)?;
     let state = store::state(user, None).await?;
-    if state.proved.is_some() || (!state.is_set_up() && !engine::must_use_a_code(&person, &state).await?) {
+    if !state.is_set_up() && !engine::must_use_a_code(&person, &state).await? {
+        // Their password is enough, so what was noted while it wasn't is held on to no longer.
+        return needs_none(&person, &state).await;
+    }
+    if state.proved.is_some() {
         return Ok(());
     }
 
@@ -248,19 +295,30 @@ fn text<'a>(value: &'a db::Value<'_>) -> Option<&'a str> {
 }
 
 /// Somebody who manages users gave a person another address. Their codes go there from now on: whoever
-/// does that could reset the person as well. The address they went to is told.
+/// does that could reset the person as well. Nothing that was sent to the address before, and no set-up that
+/// was begun with it, can be finished after this: it would make that one theirs again.
+///
+/// The address they went to is told, unless a manager gave them that one as well and no code ever came back
+/// from it. Else whoever has a manager's session could have a mail sent to any address, as often as they like.
 pub(crate) async fn address_given<U: AdminUser>(event: Event<EmailChangedByManager<U>>) -> laravel::Result<()> {
     let Ok(user) = event.user.auth_id().to_string().parse() else {
         return Ok(());
     };
-    let before: Option<Option<String>> = row(user).lock_for_update().value("address").await?;
-    let Some(before) = before.flatten() else {
+    hold(user).await?;
+    let (before, reached, given): (Option<String>, bool, bool) = row(user)
+        .select(("address", "reached", "given"))
+        .lock_for_update()
+        .first()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("the row of somebody was removed while it was held"))?;
+    row(user)
+        .update(values! { address: None::<String>, reached: false, given: true, begun: None::<String> })
+        .await?;
+    sent::end_all(user).await?;
+    let Some(before) = before.filter(|before| email::usable(before).is_some()) else {
         return Ok(());
     };
-    row(user)
-        .update(values! { address: None::<String>, reached: false })
-        .await?;
-    if same(&before, &event.email) || email::usable(&before).is_none() {
+    if (given && !reached) || same(&before, &event.email) {
         return Ok(());
     }
 

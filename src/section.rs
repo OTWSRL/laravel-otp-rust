@@ -1,10 +1,12 @@
 //! The section on Profile, where a person sets their own sign-in up, and on Edit User, where a
 //! manager sees how somebody's stands and can reset it.
 
+use std::pin::Pin;
 use std::sync::Arc;
 
 use laravel::time::ToSpan;
-use otwdesign_admin::{About, Act, Answer, Asks, Button, Card, Field, Invalid, Notice, Section};
+use otwdesign_admin::mail::{Reach, reaches_people};
+use otwdesign_admin::{About, Act, Answer, Asks, Button, Card, Field, Invalid, Notice, Person, Section};
 use qrcode::{Color, QrCode};
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +33,9 @@ const NOT_HERE: &str = "That way isn't available on this site.";
 const TOO_LONG: &str = "That is too long for an address codes can go to.";
 /// The longest address that is kept, in bytes: what its column holds, whatever the letters.
 const LONGEST_ADDRESS: usize = 191;
-const NOT_IN_USE: &str = "Set up, but not in use on this site right now.";
+const NOT_IN_USE: &str = "Set up, but not working right now: you aren't asked for a code from it.";
+const TURNED_OFF: &str = "Set up, and turned off for everybody on this site: you aren't asked for a code from it.";
+const RULES_CHANGED: &str = "The site's settings for two-step sign-in were changed just now. Try again.";
 const TOO_MANY_CHANGES: &str = "You changed your two-step sign-in ten times within an hour, and were told of each by \
                                 email. Try again in an hour.";
 const NO_CODE_CAME_YET: &str = "Your role must sign in with a code, and this is your last way to get one. Set up another \
@@ -67,19 +71,23 @@ impl Section for TwoStep {
     }
 
     async fn act(&self, act: &Act) -> laravel::Result<Answer> {
-        match (act.about().own(), act.action()) {
-            (true, "start_app") => start_app(act).await,
-            (true, "confirm_app") => confirm_app(act).await,
-            (true, "start") => start(act).await,
-            (true, "send") => send(act).await,
-            (true, "confirm") => confirm(act).await,
-            (true, "remove") => remove(act).await,
-            (true, "new_codes") => new_codes(act).await,
-            (true, "forget") => forget(act).await,
-            (true, "back") => back(act).await,
-            (false, "reset") => reset(act).await,
-            _ => Ok(Answer::refused(Invalid::form("There is no such button here."))),
-        }
+        // On the heap: the future of an answer is as large as its largest.
+        let answer: Pin<Box<dyn Future<Output = laravel::Result<Answer>> + Send + '_>> =
+            match (act.about().own(), act.action()) {
+                (true, "start_app") => Box::pin(start_app(act)),
+                (true, "confirm_app") => Box::pin(confirm_app(act)),
+                (true, "start") => Box::pin(start(act)),
+                (true, "send") => Box::pin(send(act)),
+                (true, "confirm") => Box::pin(confirm(act)),
+                (true, "remove") => Box::pin(remove(act)),
+                (true, "new_codes") => Box::pin(new_codes(act)),
+                (true, "forget") => Box::pin(forget(act)),
+                (true, "back") => Box::pin(back(act)),
+                (false, "reset") => Box::pin(reset(act)),
+                _ => return Ok(Answer::refused(Invalid::form("There is no such button here."))),
+            };
+
+        answer.await
     }
 }
 
@@ -120,7 +128,7 @@ async fn own_card(about: &About, state: &State) -> laravel::Result<Card> {
                 Some(remove_button(APP)),
             ));
         }
-        (Some(_), false) => ways.push((APP_LABEL.to_owned(), NOT_IN_USE.to_owned(), Some(remove_button(APP)))),
+        (Some(_), false) => ways.push((APP_LABEL.to_owned(), TURNED_OFF.to_owned(), Some(remove_button(APP)))),
         (None, true) => ways.push((
             APP_LABEL.to_owned(),
             "Codes from an app on your phone. They work without a signal, and can't be intercepted.".to_owned(),
@@ -139,9 +147,9 @@ async fn own_card(about: &About, state: &State) -> laravel::Result<Card> {
             method.and_then(|method| method.address.as_deref()),
         );
         let shown = address.map(|address| channel.masked(&address));
-        // Codes for the account's address go on going to the one before, until a code proves this one.
+        // Codes for the account's address go on going to the one before, until a code by email proves this one.
         let new = unproved(about, state)
-            .filter(|_| works && channel.asks_for().is_none())
+            .filter(|_| works && engine::proves_the_address(&*channel))
             .and_then(|new| channel.address(new).ok())
             .map(|new| channel.masked(&new));
         match (method, works) {
@@ -160,7 +168,10 @@ async fn own_card(about: &About, state: &State) -> laravel::Result<Card> {
                     ));
                 }
             }
-            (Some(_), false) => ways.push((label, NOT_IN_USE.to_owned(), Some(remove_button(id)))),
+            (Some(_), false) => {
+                let why = if state.rules.allows(id) { NOT_IN_USE } else { TURNED_OFF };
+                ways.push((label, why.to_owned(), Some(remove_button(id))));
+            }
             (None, true) => {
                 let text = match (channel.asks_for().is_some(), shown, new) {
                     (true, ..) => "Codes go to an address you name.".to_owned(),
@@ -346,7 +357,8 @@ async fn managed_card(about: &About, state: &State) -> laravel::Result<Card> {
         .row("Remembered browsers", state.browsers.to_string(), None)
         .text(
             "A reset is for somebody who can't get a code any more. It takes their ways, their backup codes and their \
-             remembered browsers away, and tells them by email.",
+             remembered browsers away, and tells them by email. Where their role must use a code, email is how they get \
+             one after it: while mail doesn't arrive, a reset keeps them out.",
         )
         .buttons([Button::new("reset", "Reset two-step sign-in").removes()]))
 }
@@ -378,10 +390,10 @@ struct Begun {
 }
 
 /// Begins a set-up, in the place of any before it.
-async fn begin(user: i64, way: &str, what: &str) -> laravel::Result<String> {
+async fn begin(person: &Person, way: &str, what: &str) -> laravel::Result<String> {
     laravel::crypt::encrypt(&Begun {
-        name: people::begins(user).await?,
-        user,
+        name: people::begins(person).await?,
+        user: engine::key(person)?,
         way: way.to_owned(),
         what: what.to_owned(),
         until: (store::now() + SETTING_UP_TAKES.minutes()).as_second(),
@@ -435,7 +447,7 @@ async fn start_app(act: &Act) -> laravel::Result<Answer> {
         .buttons([
             Button::new("confirm_app", "Turn on")
                 .primary()
-                .with("begun", begin(user, APP, &secret).await?),
+                .with("begun", begin(person, APP, &secret).await?),
             Button::new("back", "Cancel"),
         ]);
 
@@ -487,10 +499,24 @@ async fn named(act: &Act, state: &State) -> laravel::Result<Option<Arc<dyn AnyCh
     Ok(works(&*channel, state, &mut Asking::new()).await.then_some(channel))
 }
 
-/// Whether there is nothing left to set up for `channel`: they have it, and its codes don't go to an
-/// address their account no longer has.
+/// Whether there is nothing left to set up for `channel`: they have it, and it isn't the one that would show that
+/// their account's new address is theirs.
 fn is_done(act: &Act, state: &State, channel: &dyn AnyChannel) -> bool {
-    state.has(channel.id()).is_some() && (channel.asks_for().is_some() || unproved(act.about(), state).is_none())
+    let moves = engine::proves_the_address(channel) && unproved(act.about(), state).is_some();
+
+    state.has(channel.id()).is_some() && !moves
+}
+
+/// The address of the account a channel without a field sends the code of a set-up to: the one that code is to show
+/// as theirs, or else the one its codes for signing in will go to.
+fn of_the_account<'a>(channel: &dyn AnyChannel, act: &'a Act, state: &'a State) -> &'a str {
+    let email = act.about().person().email();
+
+    if engine::proves_the_address(channel) {
+        email
+    } else {
+        state.proved.as_deref().unwrap_or(email)
+    }
 }
 
 /// The first press on a channel: its field, when it asks for an address, or a code at once.
@@ -529,7 +555,7 @@ async fn send(act: &Act) -> laravel::Result<Answer> {
     }
     let field = channel.asks_for();
     let typed = match &field {
-        None => person.email().to_owned(),
+        None => of_the_account(&*channel, act, &state).to_owned(),
         // "Send a new code" types nothing: it is the address that was named.
         Some(field) => {
             begun(act, user, &state, channel.id()).map_or_else(|| act.value(&field.key).to_owned(), |begun| begun.what)
@@ -550,15 +576,15 @@ async fn send(act: &Act) -> laravel::Result<Answer> {
     };
     let letter = Letter {
         user,
-        channel: &*channel,
-        address: &address,
+        channel: Arc::clone(&channel),
+        address: address.clone(),
         purpose: Purpose::SetUp,
         known: false,
     };
     if let Err(refusal) = sent::send(person, letter).await? {
         return Ok(Answer::refused(Invalid::form(refusal)));
     }
-    let begun = begin(user, channel.id(), &address).await?;
+    let begun = begin(person, channel.id(), &address).await?;
     let card = Card::new()
         .text(format!(
             "We sent a code to {}. Enter it to turn this on.",
@@ -591,10 +617,15 @@ async fn confirm(act: &Act) -> laravel::Result<Answer> {
     let Some(begun) = begun(act, user, &state, channel.id()) else {
         return Ok(Answer::refused(Invalid::form(START_AGAIN)));
     };
+    let named = channel.asks_for().is_some();
+    // The account has another address by now, so the code says nothing of where the next one would go.
+    if !named && channel.address(of_the_account(&*channel, act, &state)).ok().as_ref() != Some(&begun.what) {
+        return Ok(Answer::refused(Invalid::form(START_AGAIN)));
+    }
     let letter = Letter {
         user,
-        channel: &*channel,
-        address: &begun.what,
+        channel: Arc::clone(&channel),
+        address: begun.what.clone(),
         purpose: Purpose::SetUp,
         known: false,
     };
@@ -602,17 +633,13 @@ async fn confirm(act: &Act) -> laravel::Result<Answer> {
     if !sent::redeem(&letter, &digits(act), None).await? {
         return Ok(Answer::refused(Invalid::field("code", WRONG_SENT_CODE)));
     }
-    // An address they named is this way's own. The account's is the person's, for every code that goes
-    // there.
-    let (address, proved) = match channel.asks_for() {
-        Some(_) => (Some(begun.what), None),
-        None => (None, Some(begun.what)),
-    };
     let way = Confirmed {
         method: channel.id().to_owned(),
         secret: None,
-        address,
-        proved,
+        // An address they named is this way's own. The account's is the person's, for every code and notice
+        // that goes there, and only a mail that arrived shows that it is.
+        address: named.then(|| begun.what.clone()),
+        proved: (!named && engine::proves_the_address(&*channel)).then_some(begun.what),
         last_step: None,
         begun: begun.name,
     };
@@ -696,11 +723,12 @@ async fn remove(act: &Act) -> laravel::Result<Answer> {
             .find(&way)
             .map_or_else(|| way.clone(), |channel| channel.label().to_owned())
     };
-    let last = may_go_without(act, &store::state(user, None).await?).await?;
+    let state = store::state(user, None).await?;
+    let last = may_go_without(act, &state).await?;
     let (email, name, taken) = (person.email().to_owned(), label.clone(), way.clone());
     let removed = act
         .change(async move {
-            let removed = store::remove(user, &taken, last).await?;
+            let removed = store::remove(user, &taken, last, &state.rules).await?;
             if matches!(removed, Taken::Gone) {
                 let to = people::notices_go_to(user, &email).await?;
                 email::tell(user, to, Change::Removed(name)).await?;
@@ -713,6 +741,7 @@ async fn remove(act: &Act) -> laravel::Result<Answer> {
         Taken::Gone => return Ok(Answer::done(format!("{label} was removed from your sign-in."))),
         Taken::NotThere => "That way isn't set up. Reload the page to see what is.",
         Taken::TheirLast => NO_CODE_CAME_YET,
+        Taken::RulesChanged => RULES_CHANGED,
         Taken::TooMany => TOO_MANY_CHANGES,
     };
 
@@ -757,11 +786,19 @@ async fn forget(act: &Act) -> laravel::Result<Answer> {
 async fn reset(act: &Act) -> laravel::Result<Answer> {
     let person = act.about().person();
     let (user, email) = (engine::key(person)?, person.email().to_owned());
-    act.change(async move { crate::reset::reset(user, &email).await.map(|_| ()) })
-        .await?;
+    act.change(async move {
+        for (to, change) in crate::reset::reset(user, &email).await?.told() {
+            email::tell(user, to, change).await?;
+        }
 
-    Ok(Answer::done(format!(
-        "Two-step sign-in was reset for {}.",
-        person.name()
-    )))
+        Ok(())
+    })
+    .await?;
+    let done = format!("Two-step sign-in was reset for {}.", person.name());
+
+    Ok(Answer::done(if reaches_people().await == Reach::Nobody {
+        format!("{done} This site's mail reaches nobody now, so tell them yourself.")
+    } else {
+        done
+    }))
 }

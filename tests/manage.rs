@@ -350,10 +350,11 @@ async fn the_console_resets_somebody_who_is_not_on_the_users_screen() -> laravel
     Ok(())
 }
 
-/// Codes went to the address from before a change. After a reset they go to the one of the account, so
-/// whoever types the command is told, and so are both addresses.
+/// Codes went to the address from before a change. After a reset they'd go to the one of the account, and whoever has
+/// the password may have written that one. So whoever types the command is told first, and nothing happens until they
+/// say that it is the person's; then both addresses are told.
 #[laravel::test]
-async fn the_console_says_that_codes_go_elsewhere_from_now_on() -> laravel::Result<()> {
+async fn the_console_sends_nobody_s_codes_elsewhere_unless_it_is_told_to() -> laravel::Result<()> {
     let world = World::default();
     let app = with(&world).create();
     app.scope(async || {
@@ -368,18 +369,87 @@ async fn the_console_says_that_codes_go_elsewhere_from_now_on() -> laravel::Resu
         Ok::<_, laravel::Error>(())
     })
     .await?;
-    let ran = app.command("otp:reset mallory@elsewhere.test").await;
-    ran.assert_successful();
-    let said = format!("{} {}", ran.output(), ran.error_output());
-    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(said.contains("make sure that it is theirs"), "{said}");
-    assert!(
-        said.contains("e•••@example.test") && said.contains("m•••@elsewhere.test"),
-        "{said}"
-    );
+    let run = async |line: &str, code: u8| {
+        let ran = app.command(line).await;
+        ran.assert_exit_code(code);
+        let said = format!("{} {}", ran.output(), ran.error_output());
+
+        said.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let said = run("otp:reset mallory@elsewhere.test", 1).await;
+    // In full: they are read out to the person, who says which one is theirs.
+    for part in [
+        "eve@example.test",
+        "mallory@elsewhere.test",
+        "Nothing was changed",
+        "--to-the-account",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    app.scope(async || {
+        assert_eq!(rows("otp_methods").await?, 2);
+        world.told(0).await;
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    let said = run("otp:reset mallory@elsewhere.test --to-the-account", 0).await;
+    assert!(said.contains("was reset"), "{said}");
     let mut told: Vec<String> = world.told(2).await.into_iter().map(|one| one.to).collect();
     told.sort();
     assert_eq!(told, ["eve@example.test", "mallory@elsewhere.test"]);
 
     Ok(())
+}
+
+/// The console ends when its work is done, so it waits for the mail and says when nobody was told.
+#[laravel::test]
+async fn the_console_says_when_nobody_could_be_told() -> laravel::Result<()> {
+    for (mail, says) in [(Mood::Fails, Says::Yes), (Mood::Well, Says::No)] {
+        let world = World::default();
+        let app = with(&world).create();
+        app.scope(async || with_everything(&app, &world, &account("Eve", "editor").await?).await)
+            .await?;
+        {
+            let mut state = world.state();
+            (state.mail, state.mail_says) = (mail, says);
+        }
+        let ran = app.command("otp:reset eve@example.test").await;
+        ran.assert_successful();
+        let said = format!("{} {}", ran.output(), ran.error_output());
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            said.contains("was reset") && said.contains("Tell them yourself"),
+            "{mail:?} {says:?}: {said}"
+        );
+    }
+
+    Ok(())
+}
+
+/// A manager who resets somebody is told as well.
+#[laravel::test]
+async fn a_reset_says_when_nobody_is_told_of_it() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let eve = account("Eve", "editor").await?;
+        with_everything(&app, &world, &eve).await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        let card = browser.section(&format!("/admin/users/{}/edit", eve.id)).await;
+        assert!(
+            card.text()
+                .contains("while mail doesn't arrive, a reset keeps them out"),
+            "{card:?}"
+        );
+        world.state().mail_says = Says::No;
+        let reset = format!("/admin/users/{}/sections/two_step/reset", eve.id);
+        let done = browser.press_at_with_password(&reset, json!({})).await;
+        assert!(done.said().contains("tell them yourself"), "{}", done.said());
+
+        Ok(())
+    })
+    .await
 }

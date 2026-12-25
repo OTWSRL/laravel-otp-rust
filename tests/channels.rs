@@ -259,16 +259,109 @@ async fn a_channel_that_is_out_of_order_lets_nobody_in_on_their_password() -> la
             assert!(card.text().contains("so codes are emailed to you"), "{card:?}");
             // The pages stand, with the button that removes it.
             let card = his.section("/admin/profile").await;
-            assert!(card.row("Pager").unwrap().contains("not in use") && card.has("remove", "pager"));
+            assert!(card.row("Pager").unwrap().contains("not working right now") && card.has("remove", "pager"));
             his.get(SETTINGS).await.assert_ok();
             app.travel(61.seconds());
         }
         // The same where its box is no longer ticked, and where email is no way either.
         settings(&json!({ "way_pager": "", "way_email": "" })).await?;
+        let card = his.section("/admin/profile").await;
+        for way in ["Pager", "Email"] {
+            assert!(
+                card.row(way).unwrap().contains("turned off for everybody on this site"),
+                "{card:?}"
+            );
+        }
         let mut next = Browser::new(&app);
         next.sign_in(&ada).await.assert_redirect_to(CODE).assert_guest();
         assert_eq!(next.ways().await, ["backup"]);
         next.type_code("backup", &codes[0]).await.assert_authenticated_as(&ada);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A channel that sends to the account has its address in a form of its own: that is where a chat goes, and no
+/// mail. Codes by email and notices go where they went.
+#[laravel::test]
+async fn a_channel_that_sends_to_the_account_proves_nothing_about_its_mail() -> laravel::Result<()> {
+    let world = World::default();
+    let chat = world.clone();
+    let app = with(&world)
+        .with_services(move |app| {
+            app.otp().channel(Chat(chat.clone()));
+        })
+        .create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        let card = browser.press("start", json!({ "way": "chat" })).await.card();
+        let sent = world.sent();
+        assert_eq!((sent[0].by, sent[0].to.as_str()), ("chat", "ada@chat.example.net"));
+        let confirm = also(&card.button("confirm", "chat").unwrap(), &[("code", &sent[0].code())]);
+        browser.press("confirm", confirm).await.card();
+        assert_eq!(world.told(1).await[0].to, "ada@example.test");
+        let card = browser.section("/admin/profile").await;
+        assert!(
+            card.row("Email")
+                .is_some_and(|email| !email.contains("chat.example.net")),
+            "{card:?}"
+        );
+
+        // It signs her in, which says no more of her mail.
+        app.travel(61.seconds());
+        let mut next = Browser::new(&app);
+        next.sign_in(&ada).await.assert_redirect_to(CODE);
+        let sent = world.sent();
+        assert_eq!((sent[0].by, sent[0].to.as_str()), ("chat", "ada@chat.example.net"));
+        next.type_code("chat", &sent[0].code())
+            .await
+            .assert_authenticated_as(&ada);
+        browser.press("new_codes", json!({})).await.card();
+        assert_eq!(world.told(1).await[0].to, "ada@example.test");
+
+        // It is turned off, and codes by email take its place.
+        settings(&json!({ "way_chat": "" })).await?;
+        app.travel(61.seconds());
+        let mut next = Browser::new(&app);
+        next.sign_in(&ada).await.assert_redirect_to(CODE);
+        let sent = world.sent();
+        assert_eq!((sent[0].by, sent[0].to.as_str()), ("email", "ada@example.test"));
+
+        Ok(())
+    })
+    .await
+}
+
+/// Its codes go where the account's went, also in a set-up that was begun before the account had another
+/// address.
+#[laravel::test]
+async fn a_channel_that_sends_to_the_account_is_set_up_for_the_address_it_has() -> laravel::Result<()> {
+    let world = World::default();
+    let chat = world.clone();
+    let app = with(&world)
+        .with_services(move |app| {
+            app.otp().channel(Chat(chat.clone()));
+        })
+        .create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        let card = browser.press("start", json!({ "way": "chat" })).await.card();
+        let confirm = also(&card.button("confirm", "chat").unwrap(), &[("code", &world.code())]);
+        browser
+            .post("/own-profile", &[("email", "ada.two@example.test")])
+            .await
+            .assert_ok();
+        let refused = browser.press("confirm", confirm).await.refused();
+        assert!(refused.contains("Start again"), "{refused}");
+        assert_eq!(rows("otp_methods").await?, 0);
+        app.travel(61.seconds());
+        browser.press("start", json!({ "way": "chat" })).await.card();
+        assert_eq!(world.sent()[0].to, "ada.two@chat.example.net");
 
         Ok(())
     })

@@ -6,7 +6,7 @@
 
 use laravel::db::{self, Builder, col, values};
 use laravel::time::{Timestamp, ToSpan};
-use otwdesign_admin::{Person, Values, Visit};
+use otwdesign_admin::{Person, Values, Visit, change_within};
 
 use crate::names::APP;
 use crate::people;
@@ -189,6 +189,40 @@ pub(crate) async fn hold() -> laravel::Result<Rules> {
     Rules::stored(&choices.ok_or_else(|| laravel::Error::msg(NO_SETTINGS))?)
 }
 
+/// Takes the same row and says nothing of what it holds. A reset, a deletion and a note about somebody have
+/// to go through where the settings can't be read, too: that is when they are needed.
+pub(crate) async fn hold_unread() -> laravel::Result<()> {
+    settings().lock_for_update().value::<String>("choices").await?;
+
+    Ok(())
+}
+
+/// How long a change of this package's own has, in seconds, one that isn't made through the admin: at a
+/// sign-in, when a set-up begins. It holds the settings' row, which every other change here waits for.
+pub(crate) const A_CHANGE_TAKES: u16 = 5;
+
+/// Writes something about `person`, outside any change of the admin's, and gives `None` when they are gone.
+///
+/// Whoever is deleted leaves nothing here. The listener for that holds the settings' row while it
+/// removes what there is, so whatever is written behind the same row is written before it, and removed,
+/// or finds nobody there.
+pub(crate) async fn note<T: Send + 'static>(
+    person: &Person,
+    written: impl Future<Output = laravel::Result<T>> + Send + 'static,
+) -> laravel::Result<Option<T>> {
+    let person = person.clone();
+
+    change_within(A_CHANGE_TAKES, async move {
+        hold_unread().await?;
+        if !person.is_there().await? {
+            return Ok(None);
+        }
+
+        written.await.map(Some)
+    })
+    .await
+}
+
 /// Stores the settings, and gives the rules there were and there are. Inside the admin's transaction
 /// for a save.
 ///
@@ -321,14 +355,16 @@ pub(crate) enum Taken {
     NotThere,
     /// It is their last one, and nothing shows that they would get a code without it.
     TheirLast,
+    /// It is their last one, and the settings were changed since they were asked whether it may go.
+    RulesChanged,
     TooMany,
 }
 
 /// Takes a way away, and with the last one the backup codes and the remembered browsers, which
 /// stand in for it. Inside the transaction of a change. `last` says whether they may be left without
-/// one.
-pub(crate) async fn remove(user: i64, method: &str, last: bool) -> laravel::Result<Taken> {
-    hold().await?;
+/// one, as it was under the rules `seen`.
+pub(crate) async fn remove(user: i64, method: &str, last: bool, seen: &Rules) -> laravel::Result<Taken> {
+    let rules = hold().await?;
     let have: Vec<String> = theirs(METHODS, user).lock_for_update().pluck("method").await?;
     if !have.iter().any(|one| one == method) {
         return Ok(Taken::NotThere);
@@ -336,6 +372,10 @@ pub(crate) async fn remove(user: i64, method: &str, last: bool) -> laravel::Resu
     let is_last = have.len() == 1;
     if is_last && !last {
         return Ok(Taken::TheirLast);
+    }
+    // A role of theirs may have been named a moment ago.
+    if is_last && rules != *seen {
+        return Ok(Taken::RulesChanged);
     }
     if !people::may_change(user).await? {
         return Ok(Taken::TooMany);
@@ -371,14 +411,15 @@ pub(crate) async fn reset(user: i64) -> laravel::Result<Gone> {
 
 /// Removes every row of somebody who is no more.
 pub(crate) async fn forget(user: i64) -> laravel::Result<Gone> {
-    settings().lock_for_update().value::<String>("choices").await?;
+    hold_unread().await?;
+    // First, as in every change to more than one of a person's rows.
+    let mut left = theirs(people::TABLE, user).delete().await?;
     let mut found = 0;
     for table in [METHODS, BACKUPS, BROWSERS] {
         found += theirs(table, user).delete().await?;
     }
-    let mut left = theirs(CODES, user).delete().await?;
+    left += theirs(CODES, user).delete().await?;
     left += theirs(tries::TABLE, user).delete().await?;
-    left += theirs(people::TABLE, user).delete().await?;
 
     Ok(Gone {
         set_up: found > 0,
@@ -494,14 +535,16 @@ pub(crate) async fn uses_backup_code(user: i64, typed: &str) -> laravel::Result<
 /// Doesn't ask this browser for `days`, or for as long as the settings allow by now. Nothing is kept
 /// for somebody who was deleted meanwhile: nobody would ever take it away.
 pub(crate) async fn remember(person: &Person, user: i64, browser: &str, days: u16) -> laravel::Result<()> {
-    db::transaction(async |_| {
+    let (person, browser) = (person.clone(), browser.to_owned());
+
+    change_within(A_CHANGE_TAKES, async move {
         let days = days.min(hold().await?.remember_days);
         if !person.is_there().await? {
             return Ok(());
         }
         let now = now();
         theirs(BROWSERS, user)
-            .filter(col("expires_at").le(now) | col("browser_hash").eq(browser))
+            .filter(col("expires_at").le(now) | col("browser_hash").eq(browser.as_str()))
             .delete()
             .await?;
         if days > 0 {

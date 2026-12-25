@@ -1,8 +1,10 @@
 //! Codes that are sent: made, counted, kept as hashes, and used once.
 
+use std::sync::Arc;
+
 use laravel::db::{self, Condition, col, values};
 use laravel::time::{Timestamp, ToSpan};
-use otwdesign_admin::Person;
+use otwdesign_admin::{Person, change_within};
 
 use crate::channel::{AnyChannel, Message, Purpose};
 use crate::config;
@@ -30,17 +32,18 @@ const NOT_NOW: &str = "Codes can't be sent right now. Try again later.";
 const NOT_SENT: &str = "We couldn't send your code. Try again later.";
 
 /// Whom a code is for, and where it goes.
-pub(crate) struct Letter<'a> {
+#[derive(Clone)]
+pub(crate) struct Letter {
     pub(crate) user: i64,
-    pub(crate) channel: &'a dyn AnyChannel,
-    pub(crate) address: &'a str,
+    pub(crate) channel: Arc<dyn AnyChannel>,
+    pub(crate) address: String,
     pub(crate) purpose: Purpose,
     /// Whether it is asked for in a browser its owner typed a right code in before. Codes of those
     /// are apart from the others: they are counted by themselves, and are typed there.
     pub(crate) known: bool,
 }
 
-impl Letter<'_> {
+impl Letter {
     /// What a code is hashed with: one that went to another address, or was sent for something
     /// else, is another code.
     fn parts<'b>(&'b self, user: &'b str, counted_as: &'b str, code: &'b str) -> [&'b str; 6] {
@@ -74,13 +77,7 @@ struct Earlier {
 /// setting a way up. Whoever only has somebody's password uses up the second kind and no other. And
 /// an address that people type can be typed by anyone: counted together, somebody setting up a
 /// stranger's number on their own account would use up the codes its owner signs in with.
-fn refusal(
-    earlier: &[Earlier],
-    letter: &Letter<'_>,
-    sent_to: &str,
-    limit: usize,
-    now: Timestamp,
-) -> Option<&'static str> {
+fn refusal(earlier: &[Earlier], letter: &Letter, sent_to: &str, limit: usize, now: Timestamp) -> Option<&'static str> {
     let kind = |code: &&Earlier| code.purpose == letter.purpose.name() && code.known == letter.known;
     let there: Vec<&Earlier> = earlier
         .iter()
@@ -128,16 +125,18 @@ fn refusal(
 /// Makes a code and sends it, within the limits. The ones sent before go on working for as long as
 /// they do: were they to stop, whoever has the password could stop the code its owner is typing by
 /// asking for another. `Err` is a refusal, in words for the person.
-pub(crate) async fn send(person: &Person, letter: Letter<'_>) -> laravel::Result<Result<(), &'static str>> {
+pub(crate) async fn send(person: &Person, letter: Letter) -> laravel::Result<Result<(), &'static str>> {
     let keys = Keys::of_the_application()?;
     let code = secrets::six_digits()?;
-    let counted_as = letter.channel.counted_as(letter.address);
+    let counted_as = letter.channel.counted_as(&letter.address);
     let sent_to = keys.hash(&["address", letter.channel.id(), &counted_as]);
     let hash = keys.hash(&letter.parts(&letter.user.to_string(), &counted_as, &code));
 
     // One after another behind the settings' row, so that two at the same moment count each other.
     // Nothing is sent in here: a service that takes its time would hold everybody's.
-    let issued = db::transaction(async |_| {
+    let (asked, person) = (letter.clone(), person.clone());
+    let issued = change_within(store::A_CHANGE_TAKES, async move {
+        let letter = asked;
         let rules = store::hold().await?;
         let now = now();
         let hour = col("created_at").gt(now - 1.hour());
@@ -187,7 +186,7 @@ pub(crate) async fn send(person: &Person, letter: Letter<'_>) -> laravel::Result
         site: config::site(),
         purpose: letter.purpose,
     };
-    let sent = laravel::task::timeout(SENDING_TAKES.seconds(), letter.channel.send(letter.address, &message)).await;
+    let sent = laravel::task::timeout(SENDING_TAKES.seconds(), letter.channel.send(&letter.address, &message)).await;
     let Err(reason) = sent.and_then(|sent| sent) else {
         clean_up(at).await;
         return Ok(Ok(()));
@@ -195,7 +194,7 @@ pub(crate) async fn send(person: &Person, letter: Letter<'_>) -> laravel::Result
     tracing::error!(
         channel = letter.channel.id(),
         user = letter.user,
-        reason = without(&format!("{reason:#}"), &[letter.address, &message.code]),
+        reason = without(&format!("{reason:#}"), &[&letter.address, &message.code]),
         "Two-step sign-in: a code couldn't be sent"
     );
     // It may have arrived all the same, so it stays good and is counted. They can ask again at
@@ -223,9 +222,20 @@ struct Good {
     code_hash: String,
 }
 
+/// No code that was sent to somebody and not used yet is good any more. Behind the settings' row. They stay in the
+/// count of what was sent.
+pub(crate) async fn end_all(user: i64) -> laravel::Result<()> {
+    db::table(TABLE)
+        .filter(col("user_id").eq(user) & col("used_at").is_null())
+        .update(values! { used_at: now() })
+        .await?;
+
+    Ok(())
+}
+
 /// Whether `code` is one that was sent for this and still works, and uses it up when it is. Each
 /// takes five wrong ones, and none of them is looked at while `tries` says to wait.
-pub(crate) async fn redeem(letter: &Letter<'_>, code: &str, tries: Option<&Tries>) -> laravel::Result<bool> {
+pub(crate) async fn redeem(letter: &Letter, code: &str, tries: Option<&Tries>) -> laravel::Result<bool> {
     let now = now();
     let good = || {
         db::table(TABLE)
@@ -237,7 +247,7 @@ pub(crate) async fn redeem(letter: &Letter<'_>, code: &str, tries: Option<&Tries
         return Ok(false);
     }
     let (keys, user) = (Keys::of_the_application()?, letter.user.to_string());
-    let counted_as = letter.channel.counted_as(letter.address);
+    let counted_as = letter.channel.counted_as(&letter.address);
     let parts = letter.parts(&user, &counted_as, code);
     // Every one is compared, whichever it is.
     let found = sent.iter().fold(None, |found, sent| {
@@ -283,8 +293,8 @@ mod tests {
         let now = now_for_a_test();
         let letter = |user: i64| Letter {
             user,
-            channel: &Email,
-            address: "ada@example.com",
+            channel: Arc::new(Email),
+            address: "ada@example.com".to_owned(),
             purpose: Purpose::SetUp,
             known: false,
         };

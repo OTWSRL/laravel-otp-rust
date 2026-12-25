@@ -120,6 +120,9 @@ impl Tries {
                 values! { wrong: col(format!("{TABLE}.wrong")) + 1, last_at: excluded("last_at") },
             )
             .await?;
+        if self.wrong == 0 {
+            sweep().await;
+        }
 
         Ok(self.wrong + 1 >= FREE)
     }
@@ -131,6 +134,28 @@ impl Tries {
         }
 
         Ok(())
+    }
+}
+
+/// Removes a few counts of long ago, whoever's they are, with the first wrong code of a row. They count nothing any
+/// more, and one that was written for somebody while they were being deleted is nobody's to remove.
+async fn sweep() {
+    /// How many at a time.
+    const A_FEW: u64 = 50;
+
+    let old = || db::table(TABLE).filter(col("last_at").le(long_ago()));
+    let swept = async {
+        // Read first, and removed by their keys: a statement that looks through the whole table to remove
+        // from it would hold all of it on MySQL.
+        let ids: Vec<i64> = old().limit(A_FEW).pluck("id").await?;
+        if !ids.is_empty() {
+            old().filter(col("id").is_in(ids)).delete().await?;
+        }
+
+        Ok::<_, laravel::Error>(())
+    };
+    if let Err(error) = swept.await {
+        tracing::warn!(%error, "Two-step sign-in: old counts of wrong codes couldn't be removed");
     }
 }
 

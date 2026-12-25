@@ -468,7 +468,7 @@ async fn nothing_that_was_sent_to_the_address_before_counts_after_a_manager_gave
             .update(db::values! { begun: begun })
             .await?;
         db::table("otp_codes")
-            .update(db::values! { used_at: None::<i64> })
+            .update(db::values! { used_at: None::<laravel::time::Timestamp> })
             .await?;
         let refused = hers.press("confirm", typed).await.refused();
         assert!(refused.contains("Start again"), "{refused}");

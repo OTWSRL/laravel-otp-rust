@@ -163,6 +163,9 @@ pub struct Outside {
     pub pager_ready: Option<bool>,
     /// What somebody saves on the settings screen while the pager is asked that.
     pub meanwhile: Option<Value>,
+    /// How many wrong codes are counted for the account with this id, in browsers nobody passed in, once
+    /// the pager was asked that this many times more.
+    pub guessed_meanwhile: Option<(i64, i64, usize)>,
 }
 
 /// Everything outside the application: inboxes and pagers.
@@ -279,9 +282,25 @@ impl Channel for Pager {
     }
 
     async fn ready(&self) -> laravel::Result<bool> {
-        let meanwhile = self.0.state().meanwhile.take();
+        let (meanwhile, guessed) = {
+            let mut state = self.0.state();
+            if let Some((.., asked)) = &mut state.guessed_meanwhile {
+                *asked = asked.saturating_sub(1);
+            }
+
+            (
+                state.meanwhile.take(),
+                state.guessed_meanwhile.take_if(|(.., asked)| *asked == 0),
+            )
+        };
         if let Some(choices) = meanwhile {
             settings(&choices).await?;
+        }
+        if let Some((user, wrong, _)) = guessed {
+            let row = db::values! { user_id: user, browser: "", wrong: wrong, last_at: laravel::now().timestamp() };
+            db::table("otp_tries")
+                .upsert(row, ["user_id", "browser"], ["wrong", "last_at"])
+                .await?;
         }
         self.0
             .state()

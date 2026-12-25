@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use laravel::db::{self, col};
 use laravel::time::ToSpan;
+use otwdesign_otp::Channel;
 use serde_json::json;
 
 const WRONG: &str = "Too many wrong codes. Codes are looked at again in";
@@ -260,6 +261,44 @@ async fn somebody_who_can_t_be_mailed_is_no_reason_to_stop_counting() -> laravel
         let reset = format!("/admin/users/{}/sections/two_step/reset", ada.id);
         manager.press_at_with_password(&reset, json!({})).await.card();
         assert_eq!(wrong(&ada).await?, [0; 0]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A hundred codes typed at the same moment are each looked at before any is counted. The right one among
+/// them is taken only while fewer wrong ones were written down than cost a wait.
+#[laravel::test]
+async fn a_right_code_among_many_at_once_is_none() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with_pager(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        sets_up_a_pager(&mut browser, &world, "5550123").await;
+        for (before, meanwhile, is_let_in) in [(0, 5, false), (0, 4, true), (4, 5, false), (7, 8, false), (7, 7, true)]
+        {
+            app.travel(61.minutes());
+            db::table("otp_tries").delete().await?;
+            if before > 0 {
+                world.state().guessed_meanwhile = Some((ada.id, before, 1));
+                Pager(world.clone()).ready().await?;
+                app.travel(61.minutes());
+            }
+            world.sent();
+            let mut next = Browser::new(&app);
+            next.sign_in(&ada).await.assert_redirect_to(CODE);
+            let code = world.code();
+            // The page's ways are asked for first, then the wrong codes there were are read, and then the pager
+            // is asked again.
+            world.state().guessed_meanwhile = Some((ada.id, meanwhile, 2));
+            next.type_code("pager", &code).await;
+            assert!(world.state().guessed_meanwhile.is_none(), "it was asked in between");
+            let inside = next.get("/admin").await.status().as_u16() == 200;
+            assert_eq!(inside, is_let_in, "{before} before, {meanwhile} by then");
+        }
 
         Ok(())
     })

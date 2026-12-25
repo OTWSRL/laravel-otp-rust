@@ -19,7 +19,7 @@ done
 # The test accounts' password: it exists only in the throwaway database.
 E2E_PASSWORD=$(sed -n "s/^export const PASSWORD = '\(.*\)';$/\1/p" playwright.config.ts)
 export E2E_PASSWORD
-E2E_DATABASE="$database" E2E_CROWD=56 ./e2e/serve.sh prepare > target/races-prepare.log 2>&1 || {
+E2E_DATABASE="$database" E2E_CROWD=70 ./e2e/serve.sh prepare > target/races-prepare.log 2>&1 || {
     cat target/races-prepare.log >&2
     exit 1
 }

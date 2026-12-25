@@ -67,6 +67,13 @@ class Browser:
         jar = urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
         self.session = urllib.request.build_opener(jar, NoRedirect)
 
+    def on(self, copy):
+        """The same browser, answered by that copy of the site."""
+        tab = object.__new__(Browser)
+        tab.base, tab.session = COPIES[copy % len(COPIES)], self.session
+
+        return tab
+
     def send(self, path, form=None, values=None, method=None):
         data, headers = None, {"Sec-Fetch-Site": "same-origin", "Origin": self.base}
         if form is not None:
@@ -261,23 +268,20 @@ def tries_at_a_sent_code(rounds):
 def one_way_set_up_twice(rounds):
     for _ in range(rounds):
         email, user = CROWD.person()
-        browsers = [Browser(copy) for copy in range(4)]
-        begun = []
-        for browser in browsers:
-            browser.sign_in(email)
-            _, answer = browser.press("start_app")
-            secret = key(answer)
-            begun.append((browser, secret, brings(answer, "confirm_app")))
+        browser = Browser(0)
+        browser.sign_in(email)
+        _, answer = browser.press("start_app")
+        secret, brought = key(answer), brings(answer, "confirm_app")
         answers = at_once([
-            lambda browser=browser, secret=secret, brought=brought:
-                browser.press("confirm_app", code=app_code(secret), **brought)
-            for browser, secret, brought in begun
+            lambda tab=browser.on(copy): tab.press("confirm_app", code=app_code(secret), **brought)
+            for copy in range(4)
         ])
         statuses = sorted(status for status, _ in answers)
         methods = one(f"select count(*) from otp_methods where user_id = {user}")
         backups = one(f"select count(*) from otp_backup_codes where user_id = {user}")
-        check((statuses, methods, backups) == ([200, 422, 422, 422], 1, 10),
-              f"four apps set up at once: {statuses}, {methods} kept, {backups} backup codes")
+        # The others are refused, or asked for a code first: there is a way by then.
+        check((statuses[0], set(statuses[1:]) <= {401, 422}, methods, backups) == (200, True, 1, 10),
+              f"one app set up four times at once: {statuses}, {methods} kept, {backups} backup codes")
         # The one that is kept is the one whose codes were shown.
         shown = next(codes(answer) for status, answer in answers if status == 200)
         other = waiting(email, 1)[0]
@@ -366,7 +370,7 @@ def fewer_days_and_a_sign_in(rounds):
         options = json.loads(re.search(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', page, re.S).group(1))
         options = options["props"]["options"]
         form = {f"values[{name}]": value for name, value in options["values"].items()}
-        form |= {"seen": options["seen"], "values[remember_days]": "7"}
+        form |= {"seen": options["seen"], "values[remember_days]": "7", "password": json.dumps(PASSWORD)}
         answers = at_once([lambda: admin.send(SETTINGS, form, method="PUT")[0]] + [
             lambda other=other, code=code: other.send("/admin/login/code", {"way": "backup", "code": code, "trust": "1"})[0]
             for other, code in zip(others, backups)
@@ -377,6 +381,84 @@ def fewer_days_and_a_sign_in(rounds):
         longer = [at for at in kept if at[:10] > latest.strftime("%Y-%m-%d")]
         check(not longer, f"{len(longer)} browsers are remembered for longer than the settings say")
     sql("update otp_settings set choices = '{}'")
+
+
+def hold_the_settings(seconds):
+    """The one lock of this package, held from outside, so that what waits for it waits in an order that is known."""
+    sleep = f"select pg_sleep({seconds})" if DATABASE == "postgres" else f"select sleep({seconds})"
+    held = subprocess.Popen(
+        CLIENTS[DATABASE] + [f"begin; select id from otp_settings where id = 1 for update; {sleep}; commit"],
+        stdout=subprocess.DEVNULL,
+    )
+    time.sleep(0.7)
+
+    return held
+
+
+def in_order(first, second):
+    """Both wait for the settings, `first` in front of `second`, and what each gave."""
+    held = hold_the_settings(4)
+    with concurrent.futures.ThreadPoolExecutor(2) as crowd:
+        one_ = crowd.submit(first)
+        time.sleep(1.2)
+        two = crowd.submit(second)
+        answers = one_.result(), two.result()
+    held.wait()
+
+    return answers
+
+
+TABLES = ["otp_methods", "otp_backup_codes", "otp_browsers", "otp_codes", "otp_people", "otp_tries"]
+
+
+def somebody_who_is_deleted(rounds):
+    """What a deleted person's own request writes behind their deletion is nothing."""
+    admin = Browser(1)
+    admin.sign_in("ada-chromium@example.test")
+    sql("""update otp_settings set choices = '{"remember_days": "30"}'""")
+    for nth in range(rounds):
+        email, user = CROWD.person()
+        browser, _, backups = with_an_app(email)
+        other = waiting(email, 1)[0]
+        deletes = {"action": "delete", "ids[]": str(user)}
+        does = [
+            lambda: other.send("/admin/login/code", {"way": "backup", "code": backups[0], "trust": "1"})[0],
+            lambda: browser.press("start", way="email")[0],
+            lambda: browser.press("start_app")[0],
+            lambda: other.type_code("app", "000000")[0],
+        ][nth % 4]
+        answers = in_order(lambda: admin.send("/admin/users/bulk", deletes)[0], does)
+        check(answers[0] in (302, 303), f"a deletion was answered {answers}")
+        check(one(f"select count(*) from accounts where id = {user}") == 0, f"{email} is gone: {answers}")
+        for table in TABLES:
+            left = one(f"select count(*) from {table} where user_id = {user}")
+            check(left == 0, f"{left} rows of {table} are left of somebody who is gone, round {nth}: {answers}")
+    sql("update otp_settings set choices = '{}'")
+
+
+def a_way_beside_what_takes_all_away(rounds):
+    """A way that is turned on behind a reset, or behind the last one's removal, comes with backup codes or not at
+    all: what is read behind the lock is what is so by then."""
+    admin = Browser(1)
+    admin.sign_in("ada-chromium@example.test")
+    for nth in range(rounds):
+        email, user = CROWD.person()
+        browser = Browser(0)
+        browser.sign_in(email)
+        _, answer = browser.press("start", way="email")
+        browser.press("confirm", code=mailed(email)[-1], **brings(answer, "confirm"))
+        _, answer = browser.press("start_app")
+        secret, brought = key(answer), brings(answer, "confirm_app")
+        reset = f"/admin/users/{user}/sections/two_step/reset"
+        first = [
+            lambda: admin.send(reset, values={})[0],
+            lambda: browser.press("remove", way="email")[0],
+        ][nth % 2]
+        answers = in_order(first, lambda: browser.press("confirm_app", code=app_code(secret), **brought)[0])
+        methods = one(f"select count(*) from otp_methods where user_id = {user}")
+        backups = one(f"select count(*) from otp_backup_codes where user_id = {user} and used_at is null")
+        check(answers[0] == 200 and (methods > 0) == (backups > 0),
+              f"{methods} ways and {backups} backup codes, round {nth}: {answers}")
 
 
 ROUNDS = [
@@ -390,6 +472,12 @@ ROUNDS = [
     ("fewer days beside sign-ins that are remembered", fewer_days_and_a_sign_in, 8),
     ("every kind of change to one person at once", everything_at_once, 6),
 ]
+# On SQLite whoever writes holds the whole database, so nothing waits for a row there.
+if DATABASE != "sqlite":
+    ROUNDS += [
+        ("somebody is deleted, and what they do meanwhile", somebody_who_is_deleted, 4),
+        ("a way turned on behind what takes all away", a_way_beside_what_takes_all_away, 4),
+    ]
 for name, work, rounds in ROUNDS:
     before = len(FAILED)
     work(rounds)

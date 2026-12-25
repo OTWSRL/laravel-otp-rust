@@ -271,7 +271,7 @@ then the rows of the person. A code is used by an update that only one of two re
 | --- | --- |
 | Not installed | Nothing |
 | A sign-in | One statement more. One more where a role must use a code, for the person's roles |
-| A page of the admin after it | No statement. The menu's item, at most 90 bytes of page data |
+| A page of the admin after it | No statement. The menu's item, and All Users in front of it, which the admin adds for the first item under any: 150 bytes of page data at most |
 | Profile and Edit User | One statement, about 900 and 350 bytes of page data, and the admin's file for sections (5 kB gzipped) |
 | The script of any page | Nothing: this package has none |
 | The program | 1.4 MB more of 43 MB, stripped (0.6 MB gzipped) |

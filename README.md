@@ -31,7 +31,7 @@ Register the provider after the admin's own, naming the same user type:
 ```
 
 ```sh
-cargo run -- migrate          # the five otp_ tables
+cargo run -- migrate          # the seven otp_ tables
 cargo run -- admin:install    # the capability manage_two_step, for administrators
 ```
 
@@ -46,7 +46,22 @@ Three things of the application's are needed:
   `failover` that has `log` in it.
 - **The queue**, for the mails about changes: they go through `QUEUE_CONNECTION`, like the application's other work.
   With `database`, that takes the framework's `jobs` tables and a worker (`cargo run -- queue:work`). Codes don't wait
-  for a worker: they are sent at once.
+  for a worker: they are sent at once. With `sync`, the mail is sent while nobody waits for it, and one that is on its way
+  when the application stops is lost.
+
+**And one thing of its pages.** A page of the application's own where a signed-in person changes the address or the
+password of their account asks first whether the session passed the second step: whoever has only the password can open
+that page too.
+
+```rust
+let Some(me) = auth.user().await? else { laravel::abort!(403) };
+if !otwdesign_admin::has_passed_sign_in_step(&request, &me).await? {
+    return Ok(Redirect::to("/admin/login/code").into_response());
+}
+```
+
+[Where a code goes](#where-a-code-goes) says what this package does by itself when a page doesn't ask, and where that
+ends.
 
 ## What people see
 
@@ -54,24 +69,49 @@ Three things of the application's are needed:
 
 - **Authenticator app.** They scan a picture, or type a key into the app, and turn it on with a code it shows. Any app
   reads it: Google Authenticator, 1Password, Authy and the rest (RFC 6238: SHA-1, six digits, thirty seconds).
-- **Email.** A code goes to the address of their account, whatever that is at the time.
+- **Email.** A code goes to the address of their account ([with one exception](#where-a-code-goes)).
 - **Backup codes.** Ten of them come with the first way somebody sets up, are shown once, and work once each. New
   ones take the place of the old.
 - **Remembered browsers**, where the settings let people tick "Don't ask again on this device".
 
 Setting a way up asks for the password when it wasn't typed in the last quarter of an hour, and removing one asks each
-time. With the last way go the backup codes and the remembered browsers. Each change is told to the person by email, and
-so is a backup code that was used.
+time. A set-up is finished within half an hour, once, and only the last one that was begun. With the last way go the
+backup codes and the remembered browsers. Each change is told to the person by email, and so is a backup code that was
+used. So there are ten changes an hour, and an eleventh is refused: a flood of mails would hide the one that matters.
 
 **When they sign in**, the code page asks for a code of the first way they have: the app, then a channel they named an
 address for, then email. The others are a button away. Sessions that are open elsewhere when somebody sets a way up are
-asked within a quarter of an hour.
+asked within a quarter of an hour, and before any change they make.
 
-"Remember Me" remembers the whole sign-in, code included, and ends with a new password; the admin's README says how. A
-sign-in the application's own page remembered is asked for a code when it comes to the admin.
+"Remember Me" remembers the whole sign-in, code included, for as long as the framework keeps it, whatever the settings
+say about remembering a browser. It ends with a new password, and whenever browsers are asked again: "Forget them" on
+Profile, a first way that is set up, the last one that is taken away, a manager's reset, and fewer days in the settings.
+A sign-in the application's own page remembered is asked for a code when it comes to the admin.
 
 **On Edit User**, whoever may change that person sees which ways they have, how many backup codes are left and how many
-browsers are remembered, without an address or a code, and can reset them.
+browsers are remembered, and can reset them. No code is shown there, and an address only where codes still go to one
+that isn't the account's any more, by its first letter.
+
+## Where a code goes
+
+By email a code goes to the address of the account, until that is changed. Then it goes on going to the address a code
+proved last, until a code proves the new one: on their Profile the person presses "Use the new address", in a session
+that passed the second step. Otherwise whoever has somebody's password could sign in on a page of the application's that
+asks for no code, give the account an address of their own, and have the code sent there.
+
+- **When a manager gives somebody an address** on the Users screen, codes go there from then on, and the address before is
+  told. Whoever may do that could reset the person as well. A reset does the same.
+- **Somebody whose role must use a code** and who never typed one has proved nothing yet. Their address is noted when the
+  role is named on the settings screen, and when it is changed through the application's model.
+- **An address that is no address** opens nothing. Whoever needs a code and has an account without one stays outside until
+  a manager gives them an address.
+- **While the password is enough** for somebody, their address is theirs to change, and nothing is held on to.
+
+What this package can't see is an address that is written by a query or in the database itself, past the model
+(`Updated<User>` is what it hears). Then codes go on going to the address a code proved, which is safe; but for somebody
+who was given a role after it was named and never signed in, there is nothing to compare with, and the code goes to the
+new address. So the page that changes addresses asks `has_passed_sign_in_step`, as above, or changes them through the
+model.
 
 ## Settings
 
@@ -82,14 +122,25 @@ Users → Two-step sign-in, for people who manage users and hold `manage_two_ste
 | Roles that must use a code | None at first: it is up to each person. Somebody with such a role and no way of their own gets their codes by email |
 | Ways to get a code | A box for the app and one for each channel, all ticked |
 | A sent code works for | 5, 10 or 15 minutes. 10 at first |
-| Remember a browser | Never, or for 7, 30 or 90 days. Never at first. Fewer days forget the browsers that were remembered for longer |
-| Codes an hour for setting a way up | 100 at first, for each channel, all people together |
+| Remember a browser | Never, or for 7, 30 or 90 days. Never at first. Fewer days than before ask every browser again, those with "Remember Me" too |
+| Codes an hour for setting a way up | 100 at first, for each channel, all people together. From half of them on, only people who had none this hour are sent one |
+
+Each save asks for the password of whoever saves: these settings decide how everybody signs in. The log names who
+changed which ways may be used and which roles must use a code.
 
 **Naming a role can't lock everyone out.** Whoever names a role they hold needs a way of their own that works with the
-settings they are saving, so there is one person who can take it back. Email has to stay on while a role is named. And
-where the site can't send mail at all, people with no way of their own get in with their password alone, and the log
-says so at each of those sign-ins: a code that can't arrive would keep out whoever could mend it. A mailer that is
-set up and refuses the mail is another matter: then they wait, and their code page says that no code could be sent.
+settings they are saving, so there is one person who can take it back. For the same reason nobody turns off every way they
+set up themselves. Email has to stay on while a role is named.
+
+**Turning a way off takes nobody's second step away.** Whoever set it up signs in with another way of theirs, with a code
+by email, or with a backup code; the page says which of them there is. Whoever has none of them is let in by a reset. The
+same holds for a channel that says it can't send, that can't be asked, or that was taken out of the application.
+
+**The password alone is enough** in two cases, and in no other: for somebody who set nothing up and whose roles need no
+code; and for somebody who set nothing up, whose role needs one, on a site that certainly sends no mail. The log says
+so at each of those sign-ins: a code that can't arrive would keep out whoever could mend it. A mailer that is set up and
+refuses the mail, or that can't be asked, is another matter: then they wait, and their code page says that no code
+could be sent.
 
 The settings are one row of this package's own table and not of a settings package's: they are read in the one
 statement that reads a person's ways, so a sign-in costs one statement and not two.
@@ -98,7 +149,9 @@ statement that reads a person's ways, so a sign-in costs one statement and not t
 
 - **A manager** presses "Reset two-step sign-in" on Edit User, with their own password. It takes the person's ways,
   backup codes and remembered browsers away, and tells them by email.
-- **On the server,** for one person: `cargo run -- otp:reset <id or email address>`. It does the same.
+- **On the server,** for one person: `cargo run -- otp:reset <id or email address>`. It does the same, for everybody in
+  the users table, also for those the application leaves out of the admin's Users screen. It says when their codes went to
+  another address than their account's: ask them which one is theirs before you go on.
 - **Nobody can:** set `OTP_DISABLED=true` in the environment and restart. Nobody is asked for a code while it is set,
   the log says so at each start, and nothing anybody set up is lost. Remove it when the settings are mended.
 
@@ -151,16 +204,20 @@ app.otp().channel(Pager);
 That is all: people set it up on their Profile, with a code that is sent there first, and sign in with it; it is a box on
 the settings screen; and this package makes the codes, limits them, keeps them as hashes and judges them. `Message` has
 the code, how long it works, the site's name, what it is for (`Purpose::SignIn` or `Purpose::SetUp`), and all of it in
-one line. Two more things a channel may say: `masked`, how its addresses are shown to somebody who typed the right
-password and may be somebody else (the last three characters, unless it says otherwise), and `ready`, whether it can send
-now, which is asked at the sign-in of everyone who set it up and so has to be quick.
+one line. Three more things a channel may say: `masked`, how its addresses are shown to somebody who typed the right
+password and may be somebody else (the last three characters, unless it says otherwise); `counted_as`, one spelling for
+each inbox or phone where an address can be written in several, since the limits count by it; and `ready`, whether it can
+send now, which is asked at the sign-in of everyone who set it up and so has to be quick.
 
 - **When sending fails,** the person reads that their code couldn't be sent, and can ask again at once or take another
   way. The reason is in the log, with the address and the code taken out of it. The code counts as sent, for it may have
   arrived.
 - **When it is slow,** the person waits, for fifteen seconds at most; then it has failed. Nobody else waits for it.
-- **When `ready` says no,** the channel is offered to nobody. Whoever has only that one gets in as if they had none.
-- **When `ready` fails,** nobody who has only that one gets in: not knowing isn't no. Their other ways work.
+- **When `ready` says no,** the channel is offered to nobody. Whoever has only that one gets a code by email or types a
+  backup code, and is told on the code page which way isn't available.
+- **When `ready` fails, or takes more than two seconds,** it is the same: not knowing isn't yes. All channels together have
+  three seconds. For email there is a difference: "no" lets somebody in on their password whose role must use a code and
+  who set nothing up, and an error doesn't. So say no only when it is certain.
 - **When two channels have one id,** the application doesn't start, and says which two.
 - **When a channel is taken out** of the application, whoever had set it up sees it on their Profile as not in use, with
   the button that removes it.
@@ -171,22 +228,33 @@ The example site adds one (`site/src/pager.rs`).
 
 | | |
 | --- | --- |
-| Wrong codes for an account | 5 in 15 minutes, over all its sign-ins, ways and copies of the application (the admin's count) |
-| A sent code | Works for the minutes in the settings, for five tries, once, and only the newest |
-| To one address | One code a minute, and five an hour. Signing in and setting up are counted apart |
+| Wrong codes for an account | After 5 in a row none is looked at, and none sent, for 15 minutes; after 10 for an hour, after 15 for four, after 20 for a day. After each wait one more is looked at. A right code ends it, and so do 30 days without one |
+| The admin's own count | 5 in 15 minutes, in the cache store, in front of this one |
+| A sent code | Works for the minutes in the settings, for five tries, and once |
+| To one address | One code a minute, and five an hour |
 | To one person | Ten codes an hour, wherever they go |
 | To people setting a way up | The ceiling in the settings, for each channel |
 | An app's code | Works once, and for one step of thirty seconds to either side. No code of an earlier step works after it |
+| A backup code | Works once. Ten random letters and digits: they are looked at however many wrong codes were typed |
 
-So whoever has somebody's password can use up that person's codes by email for an hour, or their five tries for a quarter
-of one, and can't get in. An app or a backup code goes past the first of the two.
+**Whoever has somebody's password** can't guess the code: that is under four hundred guesses in a year. The person is told
+by email that somebody types wrong codes after their password, once a day at most.
+
+**They can't keep the owner out either.** A browser in which its owner typed a right code before has a count of its own, and
+codes of its own: whatever others type and have sent leaves it as it is. A backup code is looked at always. What such a
+person can do is spend the tries and the codes of browsers that are new: there the owner's app and email wait as well, up to
+a day after the last wrong code, and a backup code is the way in. A new password stops them, and a manager's reset ends the
+wait.
 
 ## What is stored
 
-Five tables, each with a user's key and nothing else that names them: `otp_settings`, `otp_methods` (which ways, an app's
-secret encrypted with `APP_KEY`, an address somebody named for a channel), `otp_backup_codes`, `otp_codes` and
-`otp_browsers`. Codes, backup codes and browsers are there as hashes only; the hash of a code is made with `APP_KEY`, so a
-copy of the database alone doesn't give a six-digit code away. What was sent is kept for a day, for the limits.
+Seven tables: `otp_settings`, `otp_methods` (which ways, an app's secret encrypted with `APP_KEY`, an address somebody
+named for a channel), `otp_backup_codes`, `otp_codes`, `otp_browsers`, `otp_people` (the address of the account that a code
+proved, how many changes were made this hour, when they were told of wrong codes) and `otp_tries` (wrong codes in a row).
+Each names people by the user's key alone; the two addresses are there to be read, so they belong to what is told when
+somebody asks what is stored about them. Codes, backup codes and browsers are there as hashes only; the hash of a code is
+made with `APP_KEY`, so a copy of the database alone doesn't give a six-digit code away. What was sent is kept for a day,
+for the limits.
 
 Deleting a user takes their rows along, in the same transaction, when the application deletes them as a model (`delete()`,
 `destroy()`), as the Users screen does. A mass deletion through the query builder tells nobody, as in Laravel: run

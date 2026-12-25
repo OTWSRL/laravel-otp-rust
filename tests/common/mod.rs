@@ -363,6 +363,27 @@ async fn own_profile(auth: Auth<Account>, request: laravel::prelude::Request) ->
     Ok("Changed.")
 }
 
+/// The same page as the README has it: it asks whether the session passed the second step, and then writes
+/// with a query, which tells this package nothing.
+async fn own_profile_that_asks(
+    auth: Auth<Account>,
+    request: laravel::prelude::Request,
+) -> laravel::Result<laravel::prelude::Response> {
+    let Some(me) = auth.user().await? else {
+        laravel::abort!(403)
+    };
+    if !otwdesign_admin::has_passed_sign_in_step(&request, &me).await? {
+        return Ok(Redirect::to("/admin/login/code").into_response());
+    }
+    let email = request.parse::<Changed>()?.email.unwrap_or_default();
+    db::table("accounts")
+        .filter(db::col("id").eq(me.id))
+        .update(db::values! { email: email })
+        .await?;
+
+    Ok("Changed.".into_response())
+}
+
 /// A host whose mails go to `world`, with the admin and nothing of this package.
 pub fn without(world: &World) -> ApplicationBuilder {
     let (connection, url) = database();
@@ -396,6 +417,7 @@ pub fn without(world: &World) -> ApplicationBuilder {
             routing.web(|route| {
                 route.get("/own-sign-in/{id}", own_sign_in);
                 route.post("/own-profile", own_profile);
+                route.post("/own-profile-that-asks", own_profile_that_asks);
             });
         })
 }

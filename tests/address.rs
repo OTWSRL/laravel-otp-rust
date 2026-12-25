@@ -265,6 +265,39 @@ async fn an_address_that_was_noted_is_forgotten_while_the_password_is_enough() -
     .await
 }
 
+/// A page of the application's that asks, as the README has it, is closed to whoever has the password alone.
+#[laravel::test]
+async fn a_page_that_asks_for_the_second_step_is_closed_without_it() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let eve = account("Eve", "editor").await?;
+        settings(&json!({ "roles": role("administrator").await? })).await?;
+        let mut thief = Browser::new(&app);
+        thief.get(&format!("/own-sign-in/{}", ada.id)).await.assert_ok();
+        let form = [("email", THIEF)];
+        thief
+            .post("/own-profile-that-asks", &form)
+            .await
+            .assert_redirect_to("/admin/login/code");
+        assert_eq!(as_it_is(&ada).await?.email, "ada@example.test");
+        // Whoever passed it, and whoever needs none, goes on.
+        let mut hers = signed_in_again(&app, &ada, &world).await;
+        let form = [("email", "ada.two@example.test")];
+        hers.post("/own-profile-that-asks", &form).await.assert_ok();
+        assert_eq!(as_it_is(&ada).await?.email, "ada.two@example.test");
+        let mut his = Browser::new(&app);
+        his.get(&format!("/own-sign-in/{}", eve.id)).await.assert_ok();
+        his.post("/own-profile-that-asks", &[("email", "eve.two@example.test")])
+            .await
+            .assert_ok();
+
+        Ok(())
+    })
+    .await
+}
+
 /// Capitals are no other inbox, and a code goes to the address as the account has it.
 #[laravel::test]
 async fn an_address_written_in_other_capitals_is_the_same_one() -> laravel::Result<()> {

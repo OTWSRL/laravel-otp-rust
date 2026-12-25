@@ -7,7 +7,7 @@ use laravel::console::{Command, Console, clap};
 use laravel::db::{self, Builder};
 use laravel::event::Event;
 use laravel::model::Deleted;
-use otwdesign_admin::{AdminUser, IntegerKey};
+use otwdesign_admin::{AdminUser, IntegerKey, by_mail};
 
 use crate::email::{self, Change};
 use crate::store::{self, Gone};
@@ -17,7 +17,8 @@ use crate::{channel, people};
 ///
 /// It takes away the ways they set up, their backup codes and their remembered browsers, as the
 /// button on Edit User does, and tells them by email. They set it up again on their Profile. Whether
-/// their role must use a code is not changed: then their codes go to their email address.
+/// their role must use a code is not changed: then their codes go to their email address, also when
+/// they set their password by a link that was mailed there.
 #[derive(clap::Parser)]
 #[command(name = "otp:reset")]
 pub(crate) struct Reset<U: AdminUser> {
@@ -44,12 +45,17 @@ impl<U: AdminUser> Command for Reset<U> {
         let email = user.map(|user| user.admin_email());
         let known = email.is_some();
         let now_is = email.clone();
-        let Was { gone, codes_went_to } = db::transaction(async move |_| match email {
+        let Was {
+            gone,
+            codes_went_to,
+            by_mail,
+        } = db::transaction(async move |_| match email {
             Some(email) => reset(id, &email).await,
             // Nobody is there to be told, or to keep a row for.
             None => Ok(Was {
                 gone: store::forget(id).await?,
                 codes_went_to: None,
+                by_mail: false,
             }),
         })
         .await?;
@@ -61,7 +67,13 @@ impl<U: AdminUser> Command for Reset<U> {
                 channel::masked(now_is)
             ));
         }
-        if gone.set_up || codes_went_to.is_some() || (gone.left && !known) {
+        if by_mail {
+            console.info(
+                "They set their password by a link in an email, so no code by email let them in. From now on it does: make sure \
+                 that it was them who asked for the link.",
+            );
+        }
+        if gone.set_up || codes_went_to.is_some() || by_mail || (gone.left && !known) {
             tracing::info!(user = id, "Two-step sign-in: somebody's was reset from the console");
             console.success(format!("The two-step sign-in of the user {id} was reset."));
         } else if known {
@@ -82,15 +94,21 @@ pub(crate) struct Was {
     gone: Gone,
     /// Where codes by email went, when that was another address than their account's.
     codes_went_to: Option<String>,
+    /// Whether their password was one that a mailed link set, so that no code by email was taken.
+    by_mail: bool,
 }
 
 /// Resets somebody whose account has the address `email`, and tells them. Inside a transaction.
 ///
 /// Where their codes went to another address, both are told: the one before is the one that is known
 /// to be theirs.
+///
+/// Whoever does this vouches for them, so a code by email counts again though their password came by
+/// email too: else it would help nobody whose role must use a code.
 pub(crate) async fn reset(user: i64, email: &str) -> laravel::Result<Was> {
     let before = people::codes_go_to(user).await?;
     let gone = store::reset(user).await?;
+    let by_mail = by_mail::forget(&user.to_string()).await?;
     let codes_went_to = before.filter(|before| !people::same(before, email));
     if let Some(before) = codes_went_to.as_ref().filter(|before| email::usable(before).is_some()) {
         let change = if gone.set_up { Change::Reset } else { Change::Moved };
@@ -100,7 +118,11 @@ pub(crate) async fn reset(user: i64, email: &str) -> laravel::Result<Was> {
         email::tell(user, email.to_owned(), Change::Reset).await?;
     }
 
-    Ok(Was { gone, codes_went_to })
+    Ok(Was {
+        gone,
+        codes_went_to,
+        by_mail,
+    })
 }
 
 enum Found<U> {

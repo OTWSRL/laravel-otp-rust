@@ -54,6 +54,9 @@ pub trait Channel: Send + Sync + 'static {
     /// The field in which a person types where their codes go. `None` sends them to the address of
     /// their account: the one a code proved to be theirs last, and until one did the one the account
     /// has when the code is sent.
+    ///
+    /// A channel without a field of its own is left out while the person's password is one that a link
+    /// set which was mailed to that same address: whoever reads that mail would have both.
     fn asks_for(&self) -> Option<Field> {
         None
     }

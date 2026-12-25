@@ -1,0 +1,397 @@
+"""What is used once is used once, whoever sends it at the same moment.
+
+    python3 -I tests/races.py sqlite|postgres|mysql|mariadb
+
+Two copies of the example site run on one database (tests/races.sh starts them). Each round sets a
+person up, sends the same thing several times at once over both copies, each from a browser of its
+own, and counts who got in and what the database holds afterwards. It exits 1 if any round ends
+wrong. The crowd's accounts are used one for each round, so no count of one round is another's.
+"""
+import base64
+import concurrent.futures
+import datetime
+import hashlib
+import hmac
+import http.cookiejar
+import json
+import pathlib
+import re
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DATABASE = sys.argv[1]
+COPIES = ["http://127.0.0.1:8981", "http://127.0.0.1:8982"]
+HERE = pathlib.Path(__file__).resolve().parent.parent
+RUN = HERE / "e2e" / ".run"
+PASSWORD = re.search(r"export const PASSWORD = '([^']+)'", (HERE / "playwright.config.ts").read_text()).group(1)
+OUTBOX = RUN / "storage" / "app" / "outbox.jsonl"
+CLIENTS = {
+    "postgres": ["docker", "exec", "otp-tests-postgres-1", "psql", "-U", "postgres", "-d", "otp_e2e", "-tAc"],
+    "mysql": ["docker", "exec", "otp-tests-mysql-1", "mysql", "-uroot", "-N", "otp_e2e", "-e"],
+    "mariadb": ["docker", "exec", "otp-tests-mariadb-1", "mariadb", "-uroot", "-N", "otp_e2e", "-e"],
+}
+SECTION = "/admin/profile/sections/two_step/"
+SETTINGS = "/admin/settings/two-step"
+
+
+def sql(statement):
+    if DATABASE == "sqlite":
+        import sqlite3
+
+        with sqlite3.connect(RUN / "storage" / "app" / "e2e.sqlite", timeout=20) as database:
+            return [str(row[0]) for row in database.execute(statement).fetchall()]
+    done = subprocess.run(CLIENTS[DATABASE] + [statement], capture_output=True, text=True, check=True)
+
+    return [line.strip() for line in done.stdout.splitlines() if line.strip()]
+
+
+def one(statement):
+    return int(sql(statement)[0])
+
+
+class Browser:
+    """One person's browser, on one copy of the site."""
+
+    def __init__(self, copy):
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        self.base = COPIES[copy % len(COPIES)]
+        jar = urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+        self.session = urllib.request.build_opener(jar, NoRedirect)
+
+    def send(self, path, form=None, values=None, method=None):
+        data, headers = None, {"Sec-Fetch-Site": "same-origin", "Origin": self.base}
+        if form is not None:
+            data = urllib.parse.urlencode(form).encode()
+        if values is not None:
+            data = json.dumps({"values": values, "password": json.dumps(PASSWORD)}).encode()
+            headers |= {"Content-Type": "application/json", "Accept": "application/json"}
+        request = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
+        try:
+            answer = self.session.open(request, timeout=60)
+        except urllib.error.HTTPError as error:
+            answer = error
+        body = answer.read().decode()
+
+        return answer.status, answer.headers.get("Location", ""), body
+
+    def sign_in(self, email):
+        status, to, _ = self.send("/admin/login", {"email": email, "password": PASSWORD})
+        assert status in (302, 303), (email, status)
+
+        return to
+
+    def inside(self):
+        return self.send("/admin")[0] == 200
+
+    def type_code(self, way, code):
+        return self.send("/admin/login/code", {"way": way, "code": code})
+
+    def press(self, action, **values):
+        status, _, body = self.send(SECTION + action, values=values)
+
+        return status, json.loads(body) if body.startswith("{") else {}
+
+
+def parts(answer):
+    return (answer.get("card") or {}).get("parts") or []
+
+
+def buttons(answer):
+    return [button for part in parts(answer) for button in part.get("buttons") or []]
+
+
+def brings(answer, action):
+    return next(button.get("with") or {} for button in buttons(answer) if button["action"] == action)
+
+
+def codes(answer):
+    return next((part["codes"] for part in parts(answer) if "codes" in part), [])
+
+
+def key(answer):
+    """The app's key, which is written under the picture in groups of four."""
+    text = " ".join(part.get("text", "") for part in parts(answer))
+
+    return re.search(r"in the app instead: ((?:[A-Z2-7]{4} ?){8})", text).group(1).replace(" ", "")
+
+
+def app_code(secret, steps=0):
+    counter = struct.pack(">Q", int(time.time()) // 30 + steps)
+    digest = hmac.new(base64.b32decode(secret), counter, hashlib.sha1).digest()
+    at = digest[-1] & 15
+
+    return f"{(struct.unpack('>I', digest[at:at + 4])[0] & 0x7FFFFFFF) % 1_000_000:06}"
+
+
+def mailed(email):
+    """The codes that were sent to `email`, the newest last."""
+    lines = [json.loads(line) for line in OUTBOX.read_text().splitlines()] if OUTBOX.exists() else []
+
+    return [re.search(r"\b\d{6}\b", line["text"]).group(0) for line in lines
+            if line["to"] == email and re.search(r"code( is|$)", line.get("subject", "") + line["text"][:12])
+            and re.search(r"\b\d{6}\b", line["text"])]
+
+
+def at_once(works):
+    """Every one of `works` at the same moment, and what each gave."""
+    gate = threading.Barrier(len(works))
+
+    def after_the_gate(work):
+        gate.wait()
+
+        return work()
+
+    with concurrent.futures.ThreadPoolExecutor(len(works)) as crowd:
+        return list(crowd.map(after_the_gate, works))
+
+
+class Crowd:
+    """People nobody has asked anything of yet, one for each round."""
+
+    def __init__(self):
+        self.next = 0
+
+    def person(self):
+        self.next += 1
+        email = f"crowd{self.next}@example.test"
+        # The sign-in limits are kept in the cache table, and these rounds sign in more often than people do.
+        sql("delete from cache")
+
+        return email, int(sql(f"select id from accounts where email = '{email}'")[0])
+
+
+CROWD = Crowd()
+FAILED = []
+
+
+def check(right, what):
+    if not right:
+        FAILED.append(what)
+        print(f"  WRONG: {what}", flush=True)
+
+
+def with_an_app(email):
+    browser = Browser(0)
+    browser.sign_in(email)
+    status, answer = browser.press("start_app")
+    assert status == 200, (status, answer)
+    secret = key(answer)
+    status, answer = browser.press("confirm_app", code=app_code(secret), **brings(answer, "confirm_app"))
+    assert status == 200, (status, answer)
+
+    return browser, secret, codes(answer)
+
+
+def waiting(email, how_many):
+    """That many browsers, each with a right password and no code yet."""
+    browsers = [Browser(copy) for copy in range(how_many)]
+    for browser in browsers:
+        assert browser.sign_in(email).endswith("/admin/login/code")
+
+    return browsers
+
+
+def a_code_of_an_app(rounds):
+    for _ in range(rounds):
+        email, _ = CROWD.person()
+        _, secret, _ = with_an_app(email)
+        browsers = waiting(email, 5)
+        code = app_code(secret, 1)
+        answers = at_once([lambda browser=browser: browser.type_code("app", code)[0] for browser in browsers])
+        inside = sum(browser.inside() for browser in browsers)
+        check(inside == 1, f"one app code let {inside} in {answers}")
+
+
+def a_backup_code(rounds):
+    for _ in range(rounds):
+        email, user = CROWD.person()
+        _, _, backups = with_an_app(email)
+        browsers = waiting(email, 5)
+        at_once([lambda browser=browser: browser.type_code("backup", backups[0]) for browser in browsers])
+        inside = sum(browser.inside() for browser in browsers)
+        used = one(f"select count(*) from otp_backup_codes where user_id = {user} and used_at is not null")
+        check((inside, used) == (1, 1), f"one backup code let {inside} in and used {used}")
+
+
+def a_sent_code(rounds):
+    for _ in range(rounds):
+        email, user = CROWD.person()
+        browser = Browser(0)
+        browser.sign_in(email)
+        _, answer = browser.press("start", way="email")
+        status, answer = browser.press("confirm", code=mailed(email)[-1], **brings(answer, "confirm"))
+        check(status == 200 and len(codes(answer)) == 10, f"email was set up: {status} {answer}")
+        # Five sign-ins at the same moment ask for a code each: one is sent.
+        before = len(mailed(email))
+        browsers = [Browser(copy) for copy in range(5)]
+        at_once([lambda browser=browser: browser.sign_in(email) for browser in browsers])
+        sent = len(mailed(email)) - before
+        check(sent == 1, f"five sign-ins at once sent {sent} codes")
+        code = mailed(email)[-1]
+        at_once([lambda browser=browser: browser.type_code("email", code) for browser in browsers])
+        inside = sum(browser.inside() for browser in browsers)
+        check(inside == 1, f"one sent code let {inside} in")
+
+
+def tries_at_a_sent_code(rounds):
+    for _ in range(rounds):
+        email, user = CROWD.person()
+        browser = Browser(0)
+        browser.sign_in(email)
+        _, answer = browser.press("start", way="email")
+        brought = brings(answer, "confirm")
+        right = mailed(email)[-1]
+        wrong = f"{(int(right) + 1) % 1_000_000:06}"
+        answers = at_once([lambda: browser.press("confirm", code=wrong, **brought)[0] for _ in range(24)])
+        tries = one(f"select tries from otp_codes where user_id = {user}")
+        check(set(answers) == {422} and tries == 5, f"24 wrong codes at once were {tries} tries: {set(answers)}")
+        status, _ = browser.press("confirm", code=right, **brought)
+        check(status == 422, f"the right code after five tries was answered {status}")
+
+
+def one_way_set_up_twice(rounds):
+    for _ in range(rounds):
+        email, user = CROWD.person()
+        browsers = [Browser(copy) for copy in range(4)]
+        begun = []
+        for browser in browsers:
+            browser.sign_in(email)
+            _, answer = browser.press("start_app")
+            secret = key(answer)
+            begun.append((browser, secret, brings(answer, "confirm_app")))
+        answers = at_once([
+            lambda browser=browser, secret=secret, brought=brought:
+                browser.press("confirm_app", code=app_code(secret), **brought)
+            for browser, secret, brought in begun
+        ])
+        statuses = sorted(status for status, _ in answers)
+        methods = one(f"select count(*) from otp_methods where user_id = {user}")
+        backups = one(f"select count(*) from otp_backup_codes where user_id = {user}")
+        check((statuses, methods, backups) == ([200, 422, 422, 422], 1, 10),
+              f"four apps set up at once: {statuses}, {methods} kept, {backups} backup codes")
+        # The one that is kept is the one whose codes were shown.
+        shown = next(codes(answer) for status, answer in answers if status == 200)
+        other = waiting(email, 1)[0]
+        other.type_code("backup", shown[0])
+        check(other.inside(), "a backup code that was shown is one that was kept")
+
+
+def the_ceiling(rounds):
+    for _ in range(rounds):
+        sql("delete from otp_codes")
+        sql("""update otp_settings set choices = '{"setup_limit": "3"}'""")
+        browsers = []
+        for copy in range(8):
+            email, _ = CROWD.person()
+            browser = Browser(copy)
+            browser.sign_in(email)
+            browsers.append(browser)
+        answers = at_once([lambda browser=browser: browser.press("start", way="email")[0] for browser in browsers])
+        sent = one("select count(*) from otp_codes")
+        check((sorted(answers).count(200), sent) == (3, 3), f"a ceiling of 3 let {sent} be sent: {answers}")
+        sql("update otp_settings set choices = '{}'")
+
+
+def everything_at_once(rounds):
+    """Every kind of change to one person at the same moment: none waits for another in a circle, and
+    what is left makes sense."""
+    admin = Browser(1)
+    admin.sign_in("ada-chromium@example.test")
+    for _ in range(rounds):
+        email, user = CROWD.person()
+        browser, secret, backups = with_an_app(email)
+        others = waiting(email, 2)
+        _, answer = browser.press("start", way="email")
+        brought = brings(answer, "confirm")
+        code = mailed(email)[-1]
+        reset = f"/admin/users/{user}/sections/two_step/reset"
+        answers = at_once([
+            lambda: browser.press("confirm", code=code, **brought)[0],
+            lambda: browser.press("new_codes")[0],
+            lambda: browser.press("remove", way="app")[0],
+            lambda: admin.send(reset, values={})[0],
+            lambda: others[0].type_code("app", app_code(secret, 1))[0],
+            lambda: others[1].type_code("backup", backups[0])[0],
+            lambda: admin.send("/admin/profile")[0],
+        ])
+        check(all(status < 500 for status in answers), f"a storm was answered {answers}")
+        methods = one(f"select count(*) from otp_methods where user_id = {user}")
+        backups_left = one(f"select count(*) from otp_backup_codes where user_id = {user}")
+        check((methods > 0) == (backups_left > 0), f"{methods} ways and {backups_left} backup codes are left")
+
+
+def a_reset_and_a_sign_in(rounds):
+    """Somebody is remembered while a manager resets them: what is left asks for nothing that is gone."""
+    admin = Browser(1)
+    admin.sign_in("ada-chromium@example.test")
+    sql("""update otp_settings set choices = '{"remember_days": "30"}'""")
+    for _ in range(rounds):
+        email, user = CROWD.person()
+        _, _, backups = with_an_app(email)
+        other = waiting(email, 1)[0]
+        reset = f"/admin/users/{user}/sections/two_step/reset"
+        trust = {"way": "backup", "code": backups[0], "trust": "1"}
+        answers = at_once([
+            lambda: admin.send(reset, values={})[0],
+            lambda: other.send("/admin/login/code", trust)[0],
+        ])
+        check(all(status < 500 for status in answers), f"a reset beside a sign-in: {answers}")
+        # A browser remembered just after the reset would skip the code of a way that is set up later.
+        with_an_app(email)
+        left = one(f"select count(*) from otp_browsers where user_id = {user}")
+        check(left == 0, f"{left} browsers of before the reset aren't asked for the new app's code")
+    sql("update otp_settings set choices = '{}'")
+
+
+def fewer_days_and_a_sign_in(rounds):
+    """The settings go from thirty days to seven while browsers are being remembered for thirty: none is left that is
+    remembered for longer than seven."""
+    admin = Browser(1)
+    admin.sign_in("ada-chromium@example.test")
+    for _ in range(rounds):
+        sql("""update otp_settings set choices = '{"remember_days": "30"}'""")
+        email, user = CROWD.person()
+        _, _, backups = with_an_app(email)
+        others = waiting(email, 4)
+        page = admin.send(SETTINGS)[2]
+        options = json.loads(re.search(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', page, re.S).group(1))
+        options = options["props"]["options"]
+        form = {f"values[{name}]": value for name, value in options["values"].items()}
+        form |= {"seen": options["seen"], "values[remember_days]": "7"}
+        answers = at_once([lambda: admin.send(SETTINGS, form, method="PUT")[0]] + [
+            lambda other=other, code=code: other.send("/admin/login/code", {"way": "backup", "code": code, "trust": "1"})[0]
+            for other, code in zip(others, backups)
+        ])
+        check(set(answers) <= {302, 303}, f"fewer days beside sign-ins: {answers}")
+        kept = sql(f"select expires_at from otp_browsers where user_id = {user} order by expires_at desc")
+        latest = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=8)
+        longer = [at for at in kept if at[:10] > latest.strftime("%Y-%m-%d")]
+        check(not longer, f"{len(longer)} browsers are remembered for longer than the settings say")
+    sql("update otp_settings set choices = '{}'")
+
+
+ROUNDS = [
+    ("a code of an app, five times at once", a_code_of_an_app, 5),
+    ("a backup code, five times at once", a_backup_code, 5),
+    ("a code that is sent, and used, five times at once", a_sent_code, 4),
+    ("24 tries at one sent code at once", tries_at_a_sent_code, 3),
+    ("one way set up four times at once", one_way_set_up_twice, 5),
+    ("the ceiling for people who set a way up", the_ceiling, 1),
+    ("a reset beside a sign-in that is remembered", a_reset_and_a_sign_in, 4),
+    ("fewer days beside sign-ins that are remembered", fewer_days_and_a_sign_in, 8),
+    ("every kind of change to one person at once", everything_at_once, 6),
+]
+for name, work, rounds in ROUNDS:
+    before = len(FAILED)
+    work(rounds)
+    print(f"{DATABASE}: {name}, {rounds} rounds: {'ok' if len(FAILED) == before else 'WRONG'}", flush=True)
+sys.exit(1 if FAILED else 0)

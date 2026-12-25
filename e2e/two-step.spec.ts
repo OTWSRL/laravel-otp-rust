@@ -1,0 +1,210 @@
+import { expect, test } from '@playwright/test';
+import { PASSWORD } from '../playwright.config';
+import { anew, appShows, codeSentTo, problems, row, section, sentTo, setUpAnApp, signIn } from './helpers';
+
+/** An account of this engine's own: `ada` and `bo` are administrators, `eve` and `art` editors. */
+const account = (name: string) => `${name}-${test.info().project.name}@example.test`;
+
+test('an app is set up on Profile, asked for at the next sign-in, and reset by a manager', async ({ page }) => {
+    const heard = problems(page);
+    await signIn(page, account('eve'));
+    await expect(page).toHaveURL('/admin');
+    await page.goto('/admin/profile');
+    await expect(section(page)).toContainText('Off: you sign in with your password alone.');
+
+    // A button stands beside its text, on one line with it or under it, and never into it.
+    const words = (await row(page, 'Authenticator app').getByText('Codes from an app on your phone').boundingBox())!;
+    const press = (await row(page, 'Authenticator app').getByRole('button').boundingBox())!;
+    const beside = Math.abs(words.y + words.height / 2 - (press.y + press.height / 2)) < 2 && press.x >= words.x + words.width + 8;
+    expect(beside || press.y >= words.y + words.height + 4).toBe(true);
+
+    await section(page).getByRole('button', { name: 'Set up an app' }).click();
+    // The picture is the address an app reads, drawn with the quiet edge a scanner needs.
+    const picture = section(page).getByRole('img', { name: 'QR code for your authenticator app' });
+    await expect(picture).toBeVisible();
+    const size = await picture.boundingBox();
+    expect(size!.width).toBeGreaterThan(180);
+    await section(page).getByLabel('Code from the app').fill('000000');
+    await section(page).getByLabel('Code from the app').press('Enter');
+    await expect(section(page).getByRole('alert')).toContainText("That code isn't right.");
+    await expect(section(page).getByLabel('Code from the app')).toBeFocused();
+    await section(page).getByRole('button', { name: 'Cancel' }).click();
+    await expect(section(page)).toContainText('Off: you sign in with your password alone.');
+
+    const { key, codes } = await setUpAnApp(page);
+    await expect(section(page)).toContainText("On: after your password, you're asked for a code.");
+    // Shown once: a page drawn again has neither, and going back brings neither.
+    await page.reload();
+    await expect(section(page)).toContainText('You have 10 of 10 left.');
+    expect(await page.content()).not.toContain(codes[0]!);
+    expect(await page.content()).not.toContain(key);
+
+    await anew(page);
+    await signIn(page, account('eve'));
+    await expect(page).toHaveURL('/admin/login/code');
+    const code = page.getByLabel('Code');
+    await expect(code).toBeFocused();
+    await expect(code).toHaveAttribute('inputmode', 'numeric');
+    await expect(page.getByText('Enter the 6-digit code from your authenticator app.')).toBeVisible();
+    // Nothing is open meanwhile.
+    await page.goto('/admin/profile');
+    await expect(page).toHaveURL('/admin/login');
+    await page.goto('/admin/login/code');
+    await code.fill('000000');
+    await code.press('Enter');
+    await expect(page.getByRole('alert')).toContainText("That code isn't right.");
+    // The code that turned it on is used up, so the next one: an app a step ahead.
+    await code.fill(appShows(key, 1));
+    await code.press('Enter');
+    // To where they were going.
+    await expect(page).toHaveURL('/admin/profile');
+
+    // Without the phone: a backup code, as it was written down.
+    await anew(page);
+    await signIn(page, account('eve'));
+    await page.getByRole('button', { name: 'Backup code' }).click();
+    await expect(page.getByText('Enter one of your backup codes.')).toBeVisible();
+    await page.getByLabel('Code').fill(codes[2]!.toUpperCase());
+    await page.getByLabel('Code').press('Enter');
+    await expect(page).toHaveURL('/admin');
+    await expect.poll(() => sentTo(account('eve')).at(-1)?.subject).toBe('[Example] A backup code was used to sign in');
+
+    // Without either: a manager.
+    await anew(page);
+    await signIn(page, account('ada'));
+    await page.goto('/admin/users?s=' + encodeURIComponent(account('eve')));
+    await page.getByRole('link', { name: 'Eve Editor' }).first().click();
+    await expect(section(page)).toContainText('9 left');
+    await section(page).getByRole('button', { name: 'Reset two-step sign-in' }).click();
+    await section(page).getByLabel('Your password').fill(PASSWORD);
+    await section(page).getByLabel('Your password').press('Enter');
+    await expect(section(page).getByRole('status')).toContainText('Two-step sign-in was reset for Eve Editor.');
+    await expect(section(page)).toContainText('Off: they sign in with their password alone.');
+    await expect.poll(() => sentTo(account('eve')).at(-1)?.subject).toBe('[Example] Your two-step sign-in was reset');
+    await anew(page);
+    await signIn(page, account('eve'));
+    await expect(page).toHaveURL('/admin');
+    expect(heard).toEqual([]);
+});
+
+test('email is set up, sends a code at the sign-in, and remembers a browser where the settings let it', async ({ page }) => {
+    const heard = problems(page);
+    // Browsers may be remembered for a week.
+    await signIn(page, account('ada'));
+    await page.goto('/admin/settings/two-step');
+    await page.getByLabel('Remember a browser').selectOption('7');
+    await page.getByRole('button', { name: 'Save Changes' }).click();
+    await expect(page.getByRole('status')).toBeVisible();
+    await expect(page.getByLabel('Remember a browser')).toHaveValue('7');
+
+    await anew(page);
+    await signIn(page, account('art'));
+    await page.goto('/admin/profile');
+    await row(page, 'Email').getByRole('button', { name: 'Set up' }).click();
+    await expect(section(page)).toContainText('We sent a code to a•••@example.test.');
+    await section(page).getByLabel('Code').fill(await codeSentTo(account('art')));
+    await section(page).getByRole('button', { name: 'Turn on' }).click();
+    await expect(section(page).getByRole('listitem')).toHaveCount(10);
+
+    await anew(page);
+    await signIn(page, account('art'));
+    await expect(page.getByText('Enter the 6-digit code we sent to a•••@example.test.')).toBeVisible();
+    await page.getByRole('button', { name: /new code/i }).click();
+    await expect(page.getByRole('alert')).toContainText('Wait a minute before you ask for another code.');
+    await page.getByLabel('Code').fill(await codeSentTo(account('art'), 2));
+    await page.getByLabel(/ask again on this device for 7 days/).check();
+    await page.getByRole('button', { name: 'Verify' }).click();
+    await expect(page).toHaveURL('/admin');
+
+    // Signing out leaves the browser remembered: the password is enough here.
+    const kept = (await page.context().cookies()).filter((cookie) => cookie.name === 'admin_browser');
+    expect(kept).toHaveLength(1);
+    expect(kept[0]!.httpOnly).toBe(true);
+    await anew(page);
+    await page.context().addCookies(kept);
+    await signIn(page, account('art'));
+    await expect(page).toHaveURL('/admin');
+    await page.goto('/admin/profile');
+    await expect(section(page)).toContainText("1 browser doesn't ask you for a code.");
+    await section(page).getByRole('button', { name: 'Forget it' }).click();
+    await expect(section(page).getByRole('status')).toContainText('Every browser is asked for a code again.');
+
+    // Removed with the password, which is asked for however lately it was typed.
+    await row(page, 'Email').getByRole('button', { name: 'Remove' }).click();
+    await section(page).getByLabel('Your password').fill(PASSWORD);
+    await section(page).getByLabel('Your password').press('Enter');
+    await expect(section(page).getByRole('status')).toContainText('Email was removed from your sign-in.');
+    expect(heard).toEqual([]);
+});
+
+test("another package's channel is set up with an address of its own, and a role is made to use a code", async ({ page }) => {
+    const heard = problems(page);
+    const number = { chromium: '555-0101', firefox: '555-0102', webkit: '555-0103' }[test.info().project.name]!;
+    await signIn(page, account('bo'));
+
+    // Whoever makes the rule has a way of their own first.
+    await page.goto('/admin/settings/two-step');
+    await page.getByLabel('Administrator').check();
+    await page.getByRole('button', { name: 'Save Changes' }).click();
+    await expect(page.getByRole('alert').first()).toContainText('Set one up on your Profile first');
+
+    await page.goto('/admin/profile');
+    await row(page, 'Pager').getByRole('button', { name: 'Set up' }).click();
+    await section(page).getByLabel('Pager number').fill('12');
+    await section(page).getByRole('button', { name: 'Send a code' }).click();
+    await expect(section(page).getByRole('alert')).toContainText("A pager's number has seven digits.");
+    await expect(section(page).getByLabel('Pager number')).toHaveValue('12');
+    await section(page).getByLabel('Pager number').fill(number);
+    await section(page).getByRole('button', { name: 'Send a code' }).click();
+    await expect(section(page)).toContainText(`We sent a code to •••${number.slice(-3)}.`);
+    await section(page).getByLabel('Code').fill(await codeSentTo(number.replace('-', '')));
+    await section(page).getByRole('button', { name: 'Turn on' }).click();
+    await expect(section(page).getByRole('listitem')).toHaveCount(10);
+
+    await page.goto('/admin/settings/two-step');
+    await page.getByLabel('Administrator').check();
+    await page.getByRole('button', { name: 'Save Changes' }).click();
+    await expect(page.getByRole('status')).toBeVisible();
+    await expect(page.getByLabel('Administrator')).toBeChecked();
+
+    // Ada has no way of her own, so hers comes by email.
+    await anew(page);
+    await signIn(page, account('ada'));
+    await expect(page.getByText('Enter the 6-digit code we sent to a•••@example.test.')).toBeVisible();
+    await page.getByLabel('Code').fill(await codeSentTo(account('ada')));
+    await page.getByLabel('Code').press('Enter');
+    await expect(page).toHaveURL('/admin');
+    // The next engine's tests begin from no rule.
+    await anew(page);
+    await signIn(page, account('bo'));
+    await page.getByLabel('Code').fill(await codeSentTo(number.replace('-', ''), 2));
+    await page.getByLabel('Code').press('Enter');
+    await expect(page).toHaveURL('/admin');
+    await page.goto('/admin/settings/two-step');
+    await page.getByLabel('Administrator').uncheck();
+    await page.getByRole('button', { name: 'Save Changes' }).click();
+    await expect(page.getByRole('status')).toBeVisible();
+    expect(heard).toEqual([]);
+});
+
+test('the code page and the section fit a phone', async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 740 });
+    await signIn(page, account('eve'));
+    const { codes } = await setUpAnApp(page);
+    const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
+    expect(await fits()).toBe(true);
+    await anew(page);
+    await signIn(page, account('eve'));
+    await expect(page.getByLabel('Code')).toBeVisible();
+    expect(await fits()).toBe(true);
+    await page.getByRole('button', { name: 'Backup code' }).click();
+    await page.getByLabel('Code').fill(codes[0]!);
+    await page.getByLabel('Code').press('Enter');
+    await expect(page).toHaveURL('/admin');
+    await page.goto('/admin/profile');
+    expect(await fits()).toBe(true);
+    await section(page).getByRole('button', { name: 'Remove' }).click();
+    await section(page).getByLabel('Your password').fill(PASSWORD);
+    await section(page).getByLabel('Your password').press('Enter');
+    await expect(section(page).getByRole('status')).toContainText('Authenticator app was removed');
+});

@@ -1,0 +1,190 @@
+//! What the package costs: one statement at a sign-in, none on a page after it, and the section's
+//! one on Profile and Edit User.
+
+mod common;
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use common::*;
+use laravel::db;
+use laravel::time::ToSpan;
+use serde_json::json;
+
+/// Every statement run since the last look.
+#[derive(Clone, Default)]
+struct Queries(Arc<Mutex<Vec<String>>>);
+
+impl Queries {
+    fn listen() -> Self {
+        let queries = Self::default();
+        let seen = queries.clone();
+        db::listen(move |query| {
+            seen.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(query.sql.clone());
+        });
+
+        queries
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Those since the last look that name a table of this package's.
+    fn own(&self) -> Vec<String> {
+        self.take().into_iter().filter(|sql| sql.contains("otp_")).collect()
+    }
+}
+
+const PAGES: [&str; 5] = [
+    "/admin",
+    "/admin/packages",
+    "/admin/roles",
+    "/admin/users",
+    "/admin/users/new",
+];
+
+/// What a sign-in runs, and each page after it with the length of its data.
+async fn cost(app: &laravel::Application) -> laravel::Result<(Vec<String>, Vec<(Vec<String>, usize)>)> {
+    let ada = account("Ada", "administrator").await?;
+    let queries = Queries::listen();
+    let mut browser = Browser::new(app);
+    browser.get("/admin/login").await;
+    queries.take();
+    browser.sign_in(&ada).await.assert_authenticated_as(&ada);
+    let sign_in = queries.take();
+    // The first answer after a sign-in carries what only that one does.
+    browser.page("/admin").await;
+    let mut pages = Vec::new();
+    for path in PAGES {
+        queries.take();
+        let page = browser.page(path).await;
+        pages.push((queries.take(), page.to_string().len()));
+    }
+
+    Ok((sign_in, pages))
+}
+
+#[laravel::test]
+async fn it_costs_one_statement_at_a_sign_in_and_none_on_a_page() -> laravel::Result<()> {
+    let world = World::default();
+    let app = without(&world).create();
+    let (sign_in, pages) = app.scope(async || cost(&app).await).await?;
+    let app = with(&world).create();
+    let (with_it, pages_with_it) = app.scope(async || cost(&app).await).await?;
+
+    let own: Vec<&String> = with_it.iter().filter(|sql| sql.contains("otp_")).collect();
+    assert_eq!(own.len(), 1, "{own:#?}");
+    assert_eq!(with_it.len(), sign_in.len() + 1, "{with_it:#?}\n{sign_in:#?}");
+    for ((path, without), with) in PAGES.iter().zip(&pages).zip(&pages_with_it) {
+        assert_eq!(without.0, with.0, "{path} runs other statements");
+        // The menu's item for the settings screen, and on Roles its capability.
+        let more = with.1 - without.1;
+        assert!(
+            more <= if *path == "/admin/roles" { 260 } else { 90 },
+            "{path}: {more} bytes more"
+        );
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn each_step_of_a_sign_in_and_each_screen_runs_what_is_written_here() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let eve = account("Eve", "editor").await?;
+        let queries = Queries::listen();
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        queries.take();
+        browser.page("/admin/profile").await;
+        assert_eq!(queries.own().len(), 1, "Profile");
+        browser.page(&format!("/admin/users/{}/edit", eve.id)).await;
+        assert_eq!(queries.own().len(), 1, "Edit User");
+        browser.page(SETTINGS).await;
+        assert_eq!(queries.own().len(), 1, "the settings");
+
+        let (key, codes) = sets_up_an_app(&mut browser).await;
+        app.travel(61.seconds());
+        queries.take();
+        let mut next = Browser::new(&app);
+        next.sign_in(&ada).await;
+        assert_eq!(queries.own().len(), 1, "a sign-in that waits for an app's code");
+        next.type_code("app", &app_shows(&key, 0))
+            .await
+            .assert_authenticated_as(&ada);
+        // The ways again, the secret with the rules, and the step that is used up.
+        assert_eq!(queries.own().len(), 3, "an app's code");
+
+        let mut next = Browser::new(&app);
+        next.sign_in(&ada).await;
+        queries.take();
+        next.type_code("backup", &codes[0]).await.assert_authenticated_as(&ada);
+        assert_eq!(queries.own().len(), 3, "a backup code");
+
+        browser
+            .press_with_password("remove", json!({ "way": "app" }))
+            .await
+            .card();
+        sets_up_email(&mut browser, &world).await;
+        app.travel(61.seconds());
+        world.arrived();
+        queries.take();
+        let mut next = Browser::new(&app);
+        next.sign_in(&ada).await;
+        // The ways, them again for where it goes, the settings held, the hour's codes, the new
+        // one, and the old ones gone.
+        let own = queries.own();
+        assert_eq!(own.len(), 6, "a sign-in that sends a code: {own:#?}");
+        next.type_code("email", &world.code())
+            .await
+            .assert_authenticated_as(&ada);
+        // The ways, them again, the newest code, the try, and the use.
+        assert_eq!(queries.own().len(), 5, "a code that was sent");
+
+        // Where a role must use a code, somebody's roles are read once more, by the admin's own
+        // statement.
+        settings(&json!({ "roles": role("editor").await? })).await?;
+        app.travel(61.seconds());
+        queries.take();
+        Browser::new(&app).sign_in(&ada).await;
+        assert_eq!(queries.own().len(), 6);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The section's file is on the pages that show one, and its data is small.
+#[laravel::test]
+async fn the_section_is_on_profile_and_edit_user_and_nowhere_else() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let eve = account("Eve", "editor").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        for path in PAGES {
+            let page = browser.page(path).await.to_string();
+            assert!(!page.contains("panels.js") && !page.contains("two_step"), "{path}");
+        }
+        for path in ["/admin/profile".to_owned(), format!("/admin/users/{}/edit", eve.id)] {
+            let page = browser.page(&path).await;
+            let sections = page["props"]["sections"].to_string();
+            assert!(
+                sections.contains("two_step") && sections.len() < 900,
+                "{path}: {}",
+                sections.len()
+            );
+        }
+
+        Ok(())
+    })
+    .await
+}

@@ -1,0 +1,51 @@
+# The three database servers the tests run on besides SQLite. `./test-all.sh` asks for all three
+# running and healthy, and never starts, stops or removes one itself:
+#
+#   docker compose -p otp-tests -f tests/databases.yml up -d --wait
+#   docker compose -p otp-tests -f tests/databases.yml down --volumes
+#
+# They hold nothing but test rows and take no password. Each port is published on this machine's
+# own address, 127.0.0.1, so nothing on the network reaches it. That is not "this machine only":
+# another container on the same Docker engine reaches the port through the engine's gateway. Keep
+# nothing in these servers that a container you run shouldn't read, and remove them when the tests
+# are done.
+#
+# Each health check asks over the network, on 127.0.0.1. While an image sets itself up it runs a
+# server that answers on its socket only, and a check through the socket would say "ready" then.
+name: otp-tests
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports: ["127.0.0.1:54981:5432"]
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+      interval: 1s
+      retries: 60
+
+  mysql:
+    image: mysql:8.4
+    # Without its performance schema the server takes a few hundred megabytes less.
+    command: ["--performance-schema=OFF"]
+    environment:
+      MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+    ports: ["127.0.0.1:33981:3306"]
+    tmpfs: [/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mysql", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]
+      interval: 1s
+      retries: 90
+
+  mariadb:
+    image: mariadb:11.4
+    environment:
+      MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
+    ports: ["127.0.0.1:33982:3306"]
+    tmpfs: [/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mariadb", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]
+      interval: 1s
+      retries: 90

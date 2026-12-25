@@ -1,0 +1,62 @@
+[package]
+name = "otwdesign-laravel-otp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Two-step sign-in for the WordPress-style admin panel for Laravel Rust: an authenticator app, codes by email, backup codes"
+readme = "README.md"
+license = "GPL-2.0-or-later"
+keywords = ["laravel", "admin", "otp", "totp", "2fa"]
+categories = ["authentication", "web-programming"]
+include = ["/src/", "/database/migrations/", "/build.rs", "/README.md", "/LICENSE", "/NOTICE", "!.DS_Store"]
+
+# The crate asks Laravel for its backend-neutral `database` feature, which builds only once
+# some crate picks a driver. An application does; a build of the crate alone has to.
+[package.metadata.docs.rs]
+features = ["laravel/database-sqlite"]
+
+[lib]
+name = "otwdesign_otp"
+
+[dependencies]
+# Random codes, from the operating system. The reader of its randomness the framework uses.
+getrandom = "0.4"
+# The keyed hash that codes are kept as. The framework's own, at its versions, so the two add
+# nothing to a build.
+hmac = "0.13"
+laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = ["database"] }
+# The admin this package adds a step to. Here it is its repository, cloned beside this one; a
+# published crate asks for the version, which cargo puts in the path's place.
+otwdesign-laravel-admin = { version = "0.2.0", path = "../laravel-admin-rust" }
+# Makes the squares of the picture an authenticator app scans, and nothing that draws them.
+qrcode = { version = "0.15", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+# Compares two hashes in the same time whichever they are. Already built for the admin.
+subtle = "2"
+# The codes of an authenticator app (RFC 6238), and the base32 their secret is written in. Without
+# its own random numbers, pictures and addresses.
+totp-rs = { version = "6", default-features = false, features = ["alloc"] }
+tracing = "0.1"
+
+[dev-dependencies]
+# Every driver, so that the same tests run on each database: `OTP_TEST_DATABASE_URL` picks one.
+laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = [
+    "inertia",
+    "minijinja",
+    "database-sqlite",
+    "database-postgres",
+    "database-mysql",
+] }
+futures-util = "0.3"
+serde_json = "1"
+spatie-laravel-permission = "0.1.7"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+# `site` is a small application that hosts the admin and this package: the one `e2e/serve.sh` starts.
+[workspace]
+members = ["site"]

@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
-import { anew, appShows, codeSentTo, problems, row, section, sentTo, setUpAnApp, signIn } from './helpers';
+import { anew, appShows, codeSentTo, problems, row, saves, section, sentTo, setUpAnApp, signIn } from './helpers';
 
 /** An account of this engine's own: `ada` and `bo` are administrators, `eve` and `art` editors. */
 const account = (name: string) => `${name}-${test.info().project.name}@example.test`;
@@ -93,7 +93,10 @@ test('email is set up, sends a code at the sign-in, and remembers a browser wher
     await signIn(page, account('ada'));
     await page.goto('/admin/settings/two-step');
     await page.getByLabel('Remember a browser').selectOption('7');
+    // It says how many protections stand, so whoever sits at an open session doesn't change it.
     await page.getByRole('button', { name: 'Save Changes' }).click();
+    await expect(page.getByRole('alert').filter({ hasText: /./ })).toHaveText('Type your password to go on.');
+    await saves(page);
     await expect(page.getByRole('status')).toBeVisible();
     await expect(page.getByLabel('Remember a browser')).toHaveValue('7');
 
@@ -105,6 +108,7 @@ test('email is set up, sends a code at the sign-in, and remembers a browser wher
     await section(page).getByLabel('Code').fill(await codeSentTo(account('art')));
     await section(page).getByRole('button', { name: 'Turn on' }).click();
     await expect(section(page).getByRole('listitem')).toHaveCount(10);
+    const backups = await section(page).getByRole('listitem').allInnerTexts();
 
     await anew(page);
     await signIn(page, account('art'));
@@ -117,7 +121,7 @@ test('email is set up, sends a code at the sign-in, and remembers a browser wher
     await expect(page).toHaveURL('/admin');
 
     // Signing out leaves the browser remembered: the password is enough here.
-    const kept = (await page.context().cookies()).filter((cookie) => cookie.name === 'admin_browser');
+    const kept = (await page.context().cookies()).filter((cookie) => cookie.name.startsWith('admin_browser_'));
     expect(kept).toHaveLength(1);
     expect(kept[0]!.httpOnly).toBe(true);
     await anew(page);
@@ -128,6 +132,18 @@ test('email is set up, sends a code at the sign-in, and remembers a browser wher
     await expect(section(page)).toContainText("1 browser doesn't ask you for a code.");
     await section(page).getByRole('button', { name: 'Forget it' }).click();
     await expect(section(page).getByRole('status')).toContainText('Every browser is asked for a code again.');
+
+    // This one too, before it takes anything away: it was let in without a code.
+    await row(page, 'Email').getByRole('button', { name: 'Remove' }).click();
+    await section(page).getByLabel('Your password').fill(PASSWORD);
+    await section(page).getByLabel('Your password').press('Enter');
+    await expect(section(page).getByRole('alert')).toContainText('Reload the page');
+    await page.reload();
+    await expect(page).toHaveURL('/admin/login/code');
+    await page.getByRole('button', { name: 'Backup code' }).click();
+    await page.getByLabel('Code').fill(backups[0]!);
+    await page.getByLabel('Code').press('Enter');
+    await expect(page).toHaveURL('/admin/profile');
 
     // Removed with the password, which is asked for however lately it was typed.
     await row(page, 'Email').getByRole('button', { name: 'Remove' }).click();
@@ -145,7 +161,7 @@ test("another package's channel is set up with an address of its own, and a role
     // Whoever makes the rule has a way of their own first.
     await page.goto('/admin/settings/two-step');
     await page.getByLabel('Administrator').check();
-    await page.getByRole('button', { name: 'Save Changes' }).click();
+    await saves(page);
     await expect(page.getByRole('alert').first()).toContainText('Set one up on your Profile first');
 
     await page.goto('/admin/profile');
@@ -160,10 +176,11 @@ test("another package's channel is set up with an address of its own, and a role
     await section(page).getByLabel('Code').fill(await codeSentTo(number.replace('-', '')));
     await section(page).getByRole('button', { name: 'Turn on' }).click();
     await expect(section(page).getByRole('listitem')).toHaveCount(10);
+    const backups = await section(page).getByRole('listitem').allInnerTexts();
 
     await page.goto('/admin/settings/two-step');
     await page.getByLabel('Administrator').check();
-    await page.getByRole('button', { name: 'Save Changes' }).click();
+    await saves(page);
     await expect(page.getByRole('status')).toBeVisible();
     await expect(page.getByLabel('Administrator')).toBeChecked();
 
@@ -182,7 +199,28 @@ test("another package's channel is set up with an address of its own, and a role
     await expect(page).toHaveURL('/admin');
     await page.goto('/admin/settings/two-step');
     await page.getByLabel('Administrator').uncheck();
-    await page.getByRole('button', { name: 'Save Changes' }).click();
+    await saves(page);
+    await expect(page.getByRole('status')).toBeVisible();
+
+    // The channel is turned off: whoever set it up is still asked for a second step, and is told which.
+    await anew(page);
+    await signIn(page, account('ada'));
+    await page.goto('/admin/settings/two-step');
+    await page.getByLabel('Pager').uncheck();
+    await saves(page);
+    await expect(page.getByRole('status')).toBeVisible();
+    await anew(page);
+    await signIn(page, account('bo'));
+    await expect(page).toHaveURL('/admin/login/code');
+    await expect(page.getByText('Not available right now: Pager.')).toBeVisible();
+    await expect(page.getByText('Enter the 6-digit code we sent to b•••@example.test.')).toBeVisible();
+    await page.getByRole('button', { name: 'Backup code' }).click();
+    await page.getByLabel('Code').fill(backups[0]!);
+    await page.getByLabel('Code').press('Enter');
+    await expect(page).toHaveURL('/admin');
+    await page.goto('/admin/settings/two-step');
+    await page.getByLabel('Pager').check();
+    await saves(page);
     await expect(page.getByRole('status')).toBeVisible();
     expect(heard).toEqual([]);
 });

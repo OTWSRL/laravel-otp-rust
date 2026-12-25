@@ -77,6 +77,12 @@ export const row = (page: Page, label: string) =>
         .locator('tr')
         .filter({ has: page.locator('th', { hasText: label }) });
 
+/** Saves the settings screen, which takes the person's own password each time. */
+export async function saves(page: Page) {
+    await page.getByLabel('Your password').fill(PASSWORD);
+    await page.getByRole('button', { name: 'Save Changes' }).click();
+}
+
 /** Sets an app up on Profile, and gives its key and the backup codes. */
 export async function setUpAnApp(page: Page): Promise<{ key: string; codes: string[] }> {
     await page.goto('/admin/profile');

@@ -42,10 +42,12 @@ Three things of the application's are needed:
   made before works any more, and whoever has nothing else needs [a reset](#somebody-who-cant-get-in).
 - **Mail that reaches people**, for codes by email and for telling people about changes to their sign-in: a mailer in
   `MAIL_MAILER` such as `resend`, `ses` or one of the application's own. With the `log` mailer, which a new application
-  starts with, a code would be in the log and nowhere else, so email isn't offered, and neither is it through a
-  `failover` that has `log` in it. A package that brings the mailer answers for it (the admin's README, "The
-  application's mail"): while it has mail switched off, there is no code by email. Each mail with a code is marked
-  private there, so a log of the site's mails that keeps to the mark holds neither its subject nor its text.
+  starts with, a code would be in the log and nowhere else, so email isn't offered. Neither is it through a `failover` that
+  has `log` in it, whose mails may arrive or not: whoever must use a code and has no other way
+  [can't get in there](#somebody-who-cant-get-in). A package that brings the mailer answers for it (the admin's README, "The
+  application's mail"): while it has mail switched off there is no code by email, and nobody is let in for that. Each mail
+  with a code is marked private there, so a log of the site's mails that keeps to the mark holds neither its subject nor
+  its text.
 - **The queue**, for the mails about changes: they go through `QUEUE_CONNECTION`, like the application's other work.
   With `database`, that takes the framework's `jobs` tables and a worker (`cargo run -- queue:work`). Codes don't wait
   for a worker: they are sent at once. With `sync`, the mail is sent while nobody waits for it, and one that is on its way
@@ -148,10 +150,11 @@ everybody. Nobody is sent a mail about it. Whoever has none of them is let in by
 that says it can't send, that can't be asked, or that was taken out of the application.
 
 **The password alone is enough** in two cases, and in no other: for somebody who set nothing up and whose roles need no
-code; and for somebody who set nothing up, whose role needs one, on a site that certainly sends no mail. The log says
-so at each of those sign-ins: a code that can't arrive would keep out whoever could mend it. A mailer that is set up and
-refuses the mail, or that can't be asked, is another matter: then they wait, and their code page says that no code
-could be sent.
+code; and for somebody who set nothing up, whose role needs one, on a site whose mail certainly reaches nobody, as with the
+`log` mailer of a new application. The log says so at each of those sign-ins: without it nobody could begin. A mailer that
+is set up is another matter, whatever becomes of its mail: one that refuses it, that is switched off for now, whose key
+can't be read or that can't be asked. Then they wait, and their code page says that no code could be sent. Otherwise whoever
+can stop the site's mail could take everybody's second step away.
 
 The settings are one row of this package's own table and not of a settings package's: they are read in the one
 statement that reads a person's ways, so a sign-in costs one statement and not two.
@@ -166,6 +169,9 @@ statement that reads a person's ways, so a sign-in costs one statement and not t
   the one the account has now. Ask them which one is theirs, some other way than by either address. If it is the
   account's, add `--to-the-account`; if it isn't, put theirs back first. It says when the mail that tells them couldn't
   be sent.
+- **Nobody can, because the site's mail doesn't go out:** mend that first. With
+  [the mail package](https://crates.io/crates/otwdesign-laravel-mailer), `cargo run -- mailer:own` switches the mail on again
+  and gives it back to the application's own mailer, when that is one that sends.
 - **Nobody can:** set `OTP_DISABLED=true` in the environment and restart. Nobody is asked for a code while it is set,
   the log says so at each start, and nothing anybody set up is lost. Remove it when the settings are mended.
 

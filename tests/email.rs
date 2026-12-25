@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use laravel::config::mail::MailerConfig;
 use laravel::db::{self, col};
 use laravel::time::ToSpan;
 use serde_json::json;
@@ -334,6 +335,37 @@ async fn a_change_is_told_unless_mail_certainly_reaches_nobody() -> laravel::Res
         browser.press_with_password("new_codes", json!({})).await;
         let told = world.told(1).await;
         assert!(!told[0].private, "there is nothing in it that lets anybody in");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Mail that has another way when the first fails may arrive, whatever its last way is: so whoever must
+/// use a code is not let in without one, and a change is told.
+#[laravel::test]
+async fn mail_with_the_log_as_its_last_way_lets_nobody_in_and_tells_of_a_change() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world)
+        .with_env("MAIL_MAILER", "careful")
+        .with_config(|config, _| {
+            config
+                .mail
+                .add_mailer("careful", MailerConfig::failover(["post", "log"]));
+        })
+        .create();
+    app.scope(async || {
+        settings(&json!({ "roles": role("editor").await? })).await?;
+        let eve = account("Eve", "editor").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&eve).await.assert_redirect_to(CODE);
+        browser.get("/admin").await.assert_redirect_to("/admin/login");
+
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        sets_up_an_app(&mut browser).await;
+        assert!(world.told(1).await[0].text.contains("was set up"));
 
         Ok(())
     })

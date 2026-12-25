@@ -156,6 +156,113 @@ async fn somebody_whose_role_must_use_a_code_can_t_have_it_sent_elsewhere_either
     .await
 }
 
+/// The application's page may write the address with a query of its own, which tells nobody. So the
+/// addresses are noted when a role is named, of everybody who holds it and of nobody else.
+#[laravel::test]
+async fn the_people_of_a_role_are_reached_where_they_were_when_it_was_named() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let eve = account("Eve", "editor").await?;
+        let art = account("Art", "author").await?;
+        let staff = account("Sue", "editor").await?;
+        db::table("accounts")
+            .filter(col("id").eq(staff.id))
+            .update(db::values! { staff: true })
+            .await?;
+        // More of them than are read at a time.
+        many_editors(1_000, eve.id).await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        saves(&mut browser, &[("roles", &role("editor").await?)])
+            .await
+            .assert_redirect_to(SETTINGS);
+        assert!(said(browser.last()).is_empty(), "{}", said(browser.last()));
+        assert_eq!(rows("otp_people").await?, 1_002);
+        assert_eq!(proved(&art).await?, None);
+
+        for person in [&eve, &staff] {
+            db::table("accounts")
+                .filter(col("id").eq(person.id))
+                .update(db::values! { email: format!("thief{}@elsewhere.test", person.id) })
+                .await?;
+            let mut next = Browser::new(&app);
+            next.get(&format!("/own-sign-in/{}", person.id)).await.assert_ok();
+            next.get("/admin").await.assert_redirect_to(CODE);
+            next.send_code("email").await;
+            assert_eq!(world.sent()[0].to, person.email);
+        }
+
+        // Another role later says nothing about whom the first one named.
+        let both = format!("{},{}", role("editor").await?, role("author").await?);
+        saves(&mut browser, &[("roles", &both)])
+            .await
+            .assert_redirect_to(SETTINGS);
+        assert_eq!(proved(&eve).await?.as_deref(), Some("eve@example.test"));
+        assert_eq!(proved(&art).await?.as_deref(), Some("art@example.test"));
+
+        Ok(())
+    })
+    .await
+}
+
+/// `many` accounts with the role of the account `like`.
+async fn many_editors(many: i64, like: i64) -> laravel::Result<()> {
+    let held: Vec<(i64, String)> = db::table("model_has_roles")
+        .filter(col("model_id").eq(like))
+        .select(("role_id", "model_type"))
+        .get()
+        .await?;
+    let (role, kind) = &held[0];
+    for page in 0..many / 100 {
+        let ids = (0..100).map(|nth| 10_000 + page * 100 + nth);
+        let people: Vec<db::Values> = ids
+            .clone()
+            .map(|id| {
+                db::values! { id: id, name: format!("E{id}"), email: format!("e{id}@example.test"), password: "x", staff: false }
+            })
+            .collect();
+        db::table("accounts").insert(people).await?;
+        let roles: Vec<db::Values> = ids
+            .map(|id| db::values! { role_id: *role, model_type: kind, model_id: id })
+            .collect();
+        db::table("model_has_roles").insert(roles).await?;
+    }
+
+    Ok(())
+}
+
+/// While nobody asks somebody for a code, the address of their account is theirs to change, and codes go
+/// to that one once a role of theirs is named.
+#[laravel::test]
+async fn an_address_that_was_noted_is_forgotten_while_the_password_is_enough() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        sets_up_email(&mut browser, &world).await;
+        browser
+            .press_with_password("remove", json!({ "way": "email" }))
+            .await
+            .card();
+        assert_eq!(proved(&ada).await?.as_deref(), Some("ada@example.test"));
+        changes_their_address(&app, &ada, "ada.two@example.test").await;
+        let now = as_it_is(&ada).await?;
+        Browser::new(&app).sign_in(&now).await.assert_authenticated_as(&now);
+        assert_eq!(proved(&ada).await?, None);
+        settings(&json!({ "roles": role("administrator").await? })).await?;
+        app.travel(61.seconds());
+        Browser::new(&app).sign_in(&now).await.assert_redirect_to(CODE);
+        assert_eq!(world.sent()[0].to, "ada.two@example.test");
+
+        Ok(())
+    })
+    .await
+}
+
 /// Capitals are no other inbox, and a code goes to the address as the account has it.
 #[laravel::test]
 async fn an_address_written_in_other_capitals_is_the_same_one() -> laravel::Result<()> {

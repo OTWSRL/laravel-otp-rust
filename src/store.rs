@@ -49,8 +49,11 @@ pub(crate) struct State {
     pub(crate) browsers: i64,
     /// Whether the browser that was asked about is one of them.
     pub(crate) known: bool,
-    /// Where codes go that are sent to the account's address: the one a code proved last.
+    /// Where codes go that are sent to the account's address: the one a code proved last, or the one
+    /// they had when they first needed codes.
     pub(crate) proved: Option<String>,
+    /// Whether a code that went there came back.
+    pub(crate) reached: bool,
     /// The set-up they began last, by its name.
     pub(crate) begun: Option<String>,
     /// Wrong codes in a row, in the count the browser belongs to that was asked about.
@@ -79,6 +82,7 @@ struct Read {
     browsers: i64,
     known: i64,
     proved: Option<String>,
+    reached: Option<bool>,
     begun: Option<String>,
     wrong: Option<i64>,
     last_wrong_at: Option<Timestamp>,
@@ -124,7 +128,10 @@ async fn read(user: i64, visit: Option<&Visit>, rules: Option<&Rules>) -> larave
             count(of(BACKUPS)).alias("backups_made"),
             count(remembered()).alias("browsers"),
             count(remembered().filter(col(format!("{BROWSERS}.browser_hash")).eq(remembered_as))).alias("known"),
+        ))
+        .add_select((
             col(format!("{}.address", people::TABLE)).alias("proved"),
+            col(format!("{}.reached", people::TABLE)),
             col(format!("{}.begun", people::TABLE)),
             col(format!("{}.wrong", tries::TABLE)),
             col(format!("{}.last_at", tries::TABLE)).alias("last_wrong_at"),
@@ -147,6 +154,7 @@ async fn read(user: i64, visit: Option<&Visit>, rules: Option<&Rules>) -> larave
         browsers: first.browsers,
         known: first.known > 0,
         proved: first.proved.clone(),
+        reached: first.reached.unwrap_or_default(),
         begun: first.begun.clone(),
         tries: Tries::read(user, counted_as, first.wrong, first.last_wrong_at),
         methods: rows

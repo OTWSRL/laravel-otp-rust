@@ -651,10 +651,12 @@ async fn may_go_without(act: &Act, state: &State) -> laravel::Result<bool> {
 
     Ok(match engine::stand(person, &nothing).await? {
         Stand::Free { .. } => true,
-        Stand::Asked { ways, .. } => ways.iter().any(|way| {
-            matches!(way, Way::Channel { address, .. } if state.proved.as_ref() == Some(address))
-                && unproved(act.about(), state).is_none()
-        }),
+        Stand::Asked { ways, .. } => {
+            let goes_there =
+                |way: &Way| matches!(way, Way::Channel { address, .. } if state.proved.as_ref() == Some(address));
+
+            state.reached && unproved(act.about(), state).is_none() && ways.iter().any(goes_there)
+        }
         Stand::Closed(_) => false,
     })
 }

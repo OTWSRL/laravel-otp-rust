@@ -549,6 +549,37 @@ impl<'a> Browser<'a> {
     }
 }
 
+/// Saves the settings screen, as it stands but for `changes`, with the password typed for it.
+pub async fn saves<'b>(browser: &'b mut Browser<'_>, changes: &[(&str, &str)]) -> &'b TestResponse {
+    saves_with(browser, changes, PASSWORD).await
+}
+
+pub async fn saves_with<'b>(
+    browser: &'b mut Browser<'_>,
+    changes: &[(&str, &str)],
+    password: &str,
+) -> &'b TestResponse {
+    let page = browser.page(SETTINGS).await;
+    let options = &page["props"]["options"];
+    let mut values = options["values"].clone();
+    for (key, value) in changes {
+        values[*key] = json!(value);
+    }
+    let mut form = vec![
+        ("seen".to_owned(), options["seen"].as_str().unwrap().to_owned()),
+        ("password".to_owned(), serde_json::to_string(password).unwrap()),
+    ];
+    form.extend(
+        values
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (format!("values[{key}]"), value.as_str().unwrap().to_owned())),
+    );
+
+    browser.put(SETTINGS, &form).await
+}
+
 /// What a press was answered with.
 #[derive(Debug)]
 pub struct Pressed {

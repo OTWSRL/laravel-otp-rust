@@ -38,7 +38,11 @@ async fn write(new: Values, updates: impl IntoUpdates + Send) -> laravel::Result
 
 /// Notes that a code that went to `address` came back.
 pub(crate) async fn proved(user: i64, address: &str) -> laravel::Result<()> {
-    write(values! { user_id: user, address: address }, ["address"]).await
+    write(
+        values! { user_id: user, address: address, reached: true },
+        ["address", "reached"],
+    )
+    .await
 }
 
 /// From now on every browser of theirs is asked for a code, whatever it remembers.
@@ -152,6 +156,55 @@ pub(crate) async fn mark(user: i64) -> laravel::Result<String> {
     ))
 }
 
+/// Notes the address of everybody who holds one of `roles`, where none is noted yet: a role was named that
+/// must use a code. Nobody has proved an address by then, and the one they have today is a better guess
+/// than whatever it is changed to before their first code.
+pub(crate) async fn note_addresses<U: AdminUser>(roles: &[String]) -> laravel::Result<()> {
+    /// How many people are read and written at a time.
+    const PAGE: u64 = 500;
+
+    let mut after: Option<String> = None;
+    loop {
+        let page = Person::holding::<U>(roles, after.as_deref(), PAGE).await?;
+        let Some(last) = page.last() else {
+            return Ok(());
+        };
+        after = Some(last.id().to_owned());
+        let keys: Vec<i64> = page.iter().map(engine::key).collect::<laravel::Result<_>>()?;
+        let noted: Vec<i64> = db::table(TABLE)
+            .filter(col("user_id").is_in(keys.clone()) & col("address").is_not_null())
+            .use_write_connection()
+            .pluck("user_id")
+            .await?;
+        let new: Vec<Values> = keys
+            .iter()
+            .zip(&page)
+            .filter(|(user, _)| !noted.contains(user))
+            .map(|(user, person)| values! { user_id: *user, address: person.email() })
+            .collect();
+        if !new.is_empty() {
+            db::table(TABLE).upsert(new, ["user_id"], ["address"]).await?;
+        }
+        if (page.len() as u64) < PAGE {
+            return Ok(());
+        }
+    }
+}
+
+/// Forgets the address that was noted of somebody who signs in with their password alone, once their
+/// account has another: while nothing is protected, what the account says is as good. Were it kept, their
+/// codes would go to an address of long ago when a role of theirs is named.
+pub(crate) async fn needs_none(person: &Person, state: &store::State) -> laravel::Result<()> {
+    if state.proved.as_ref().is_none_or(|proved| same(proved, person.email())) {
+        return Ok(());
+    }
+    row(engine::key(person)?)
+        .update(values! { address: None::<String>, reached: false })
+        .await?;
+
+    Ok(())
+}
+
 /// Whether two addresses are one inbox.
 pub(crate) fn same(one: &str, other: &str) -> bool {
     Email.counted_as(one.trim()) == Email.counted_as(other.trim())
@@ -184,7 +237,7 @@ pub(crate) async fn address_changed<U: AdminUser>(event: Event<Updated<U>>) -> l
         return Ok(());
     }
 
-    proved(user, before).await
+    write(values! { user_id: user, address: before }, ["address"]).await
 }
 
 fn text<'a>(value: &'a db::Value<'_>) -> Option<&'a str> {
@@ -204,7 +257,9 @@ pub(crate) async fn address_given<U: AdminUser>(event: Event<EmailChangedByManag
     let Some(before) = before.flatten() else {
         return Ok(());
     };
-    row(user).update(values! { address: None::<String> }).await?;
+    row(user)
+        .update(values! { address: None::<String>, reached: false })
+        .await?;
     if same(&before, &event.email) || email::usable(&before).is_none() {
         return Ok(());
     }

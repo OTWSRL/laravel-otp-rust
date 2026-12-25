@@ -143,12 +143,16 @@ async fn whatever_asks_everybody_again_ends_remember_me_too() -> laravel::Result
         comes_back(&app, &passes).await.assert_redirect_to(CODE);
 
         let passes = remembers(Some(&key)).await;
-        saves_fewer_days(&mut manager, "7").await;
+        saves(&mut manager, &[("remember_days", "7")])
+            .await
+            .assert_redirect_to(SETTINGS);
         comes_back(&app, &passes).await.assert_redirect_to(CODE);
 
         // The same number of days again asks nobody.
         let passes = remembers(Some(&key)).await;
-        saves_fewer_days(&mut manager, "7").await;
+        saves(&mut manager, &[("remember_days", "7")])
+            .await
+            .assert_redirect_to(SETTINGS);
         comes_back(&app, &passes).await.assert_ok();
 
         let reset = format!("/admin/users/{}/sections/two_step/reset", ada.id);
@@ -185,25 +189,6 @@ async fn comes_back(app: &laravel::Application, passes: &[(&'static str, String)
     }
 
     request.await
-}
-
-async fn saves_fewer_days(manager: &mut Browser<'_>, days: &str) {
-    let options = manager.page(SETTINGS).await["props"]["options"].clone();
-    let mut form = vec![
-        ("seen".to_owned(), options["seen"].as_str().unwrap().to_owned()),
-        ("password".to_owned(), serde_json::to_string(PASSWORD).unwrap()),
-    ];
-    for (key, value) in options["values"].as_object().unwrap() {
-        let value = if key == "remember_days" {
-            days
-        } else {
-            value.as_str().unwrap()
-        };
-        form.push((format!("values[{key}]"), value.to_owned()));
-    }
-    manager.put(SETTINGS, &form).await.assert_redirect_to(SETTINGS);
-    let said = said(manager.last());
-    assert!(said.is_empty(), "{said}");
 }
 
 /// Of the set-ups somebody began, the last can be finished, once, and not after it was called off, or

@@ -75,7 +75,7 @@ impl<U: AdminUser> ServiceProvider for OtpServiceProvider<U> {
         admin.capability(MANAGE_TWO_STEP, "Manage two-step sign-in");
         admin.sign_in_step(step::TwoStep);
         admin.section(section::TwoStep);
-        admin.settings(screen::Settings).under("users");
+        admin.settings(screen::Settings::<U>::new()).under("users");
         app.commands().add::<reset::Reset<U>>();
         app.events()
             .listen_at_dispatch(reset::goes_with::<U>)

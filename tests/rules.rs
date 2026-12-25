@@ -5,37 +5,9 @@ mod common;
 
 use common::*;
 use laravel::db;
-use laravel::testing::TestResponse;
 use laravel::time::ToSpan;
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
-
-/// Saves the settings screen, as it stands but for `changes`, with the password typed for it.
-async fn save<'b>(browser: &'b mut Browser<'_>, changes: &[(&str, &str)]) -> &'b TestResponse {
-    save_with(browser, changes, PASSWORD).await
-}
-
-async fn save_with<'b>(browser: &'b mut Browser<'_>, changes: &[(&str, &str)], password: &str) -> &'b TestResponse {
-    let page = browser.page(SETTINGS).await;
-    let options = &page["props"]["options"];
-    let mut values = options["values"].clone();
-    for (key, value) in changes {
-        values[*key] = json!(value);
-    }
-    let mut form = vec![
-        ("seen".to_owned(), options["seen"].as_str().unwrap().to_owned()),
-        ("password".to_owned(), serde_json::to_string(password).unwrap()),
-    ];
-    form.extend(
-        values
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(key, value)| (format!("values[{key}]"), value.as_str().unwrap().to_owned())),
-    );
-
-    browser.put(SETTINGS, &form).await
-}
 
 async fn stored() -> laravel::Result<Value> {
     let choices: String = db::table("otp_settings").value("choices").await?.expect("the settings");
@@ -60,7 +32,7 @@ async fn the_screen_offers_the_defaults_and_keeps_what_is_chosen() -> laravel::R
                 "code_minutes": "10", "remember_days": "0", "setup_limit": "100",
             })
         );
-        save(
+        saves(
             &mut browser,
             &[("remember_days", "30"), ("way_pager", ""), ("setup_limit", "20")],
         )
@@ -91,7 +63,7 @@ async fn the_screen_offers_the_defaults_and_keeps_what_is_chosen() -> laravel::R
             ("setup_limit", "9999"),
             ("setup_limit", "ten"),
         ] {
-            let answer = said(save(&mut browser, &[(key, value)]).await);
+            let answer = said(saves(&mut browser, &[(key, value)]).await);
             assert!(answer.contains(key), "{key} {value}: {answer}");
         }
         assert_eq!(stored().await?, kept);
@@ -141,7 +113,7 @@ async fn a_role_that_must_use_a_code_gets_it_by_email_until_a_way_is_set_up() ->
         browser.sign_in(&ada).await;
         let mut hers = Browser::new(&app);
         hers.sign_in(&eve).await.assert_authenticated_as(&eve);
-        save(&mut browser, &[("roles", &role("editor").await?)])
+        saves(&mut browser, &[("roles", &role("editor").await?)])
             .await
             .assert_redirect_to(SETTINGS);
         world.sent();
@@ -205,19 +177,19 @@ async fn whoever_names_their_own_role_has_a_way_of_their_own_first() -> laravel:
         let administrators = role("administrator").await?;
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await;
-        let refused = said(save(&mut browser, &[("roles", &administrators)]).await);
+        let refused = said(saves(&mut browser, &[("roles", &administrators)]).await);
         assert!(refused.contains("Set one up on your Profile first"), "{refused}");
         assert_eq!(stored().await?, json!({}));
 
         let (_, _) = sets_up_an_app(&mut browser).await;
         // An app that these very settings turn off is no way to get in.
-        let refused = said(save(&mut browser, &[("roles", &administrators), ("way_app", "")]).await);
+        let refused = said(saves(&mut browser, &[("roles", &administrators), ("way_app", "")]).await);
         assert!(refused.contains("Set one up on your Profile first"), "{refused}");
         // Email has to stay on for whoever has nothing yet.
-        let refused = said(save(&mut browser, &[("roles", &administrators), ("way_email", "")]).await);
+        let refused = said(saves(&mut browser, &[("roles", &administrators), ("way_email", "")]).await);
         assert!(refused.contains("Leave Email on"), "{refused}");
         assert_eq!(stored().await?, json!({}));
-        save(&mut browser, &[("roles", &administrators)])
+        saves(&mut browser, &[("roles", &administrators)])
             .await
             .assert_redirect_to(SETTINGS);
         assert_eq!(stored().await?["roles"], json!(administrators));
@@ -327,7 +299,7 @@ async fn a_browser_is_remembered_for_as_long_as_the_settings_say() -> laravel::R
             .type_code("backup", &codes[2])
             .await
             .assert_authenticated_as(&ada);
-        save(&mut browser, &[("remember_days", "7")])
+        saves(&mut browser, &[("remember_days", "7")])
             .await
             .assert_redirect_to(SETTINGS);
         assert_eq!(rows("otp_browsers").await?, 0);
@@ -393,7 +365,7 @@ async fn settings_that_can_t_be_read_let_nobody_in() -> laravel::Result<()> {
         db::table("otp_settings").update(db::values! { choices: "{" }).await?;
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await.assert_authenticated_as(&ada);
-        save(&mut browser, &[]).await.assert_redirect_to(SETTINGS);
+        saves(&mut browser, &[]).await.assert_redirect_to(SETTINGS);
         assert_eq!(stored().await?["code_minutes"], "10");
 
         Ok(())
@@ -454,11 +426,11 @@ async fn turning_ways_off_takes_the_password_each_time() -> laravel::Result<()> 
         // The password was typed a moment ago.
         browser.sign_in(&ada).await;
         for wrong in ["", "not it"] {
-            let refused = said(save_with(&mut browser, &[("way_app", "")], wrong).await);
+            let refused = said(saves_with(&mut browser, &[("way_app", "")], wrong).await);
             assert!(refused.contains("password"), "{refused}");
             assert_eq!(stored().await?, json!({}), "{wrong}");
         }
-        save(&mut browser, &[("way_app", "")])
+        saves(&mut browser, &[("way_app", "")])
             .await
             .assert_redirect_to(SETTINGS);
         assert_eq!(stored().await?["way_app"], "");
@@ -478,7 +450,7 @@ async fn nobody_turns_off_every_way_they_have_themselves() -> laravel::Result<()
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await;
         sets_up_an_app(&mut browser).await;
-        let refused = said(save(&mut browser, &[("way_app", "")]).await);
+        let refused = said(saves(&mut browser, &[("way_app", "")]).await);
         assert!(
             refused.contains("turns off every way you set up for yourself"),
             "{refused}"
@@ -486,7 +458,7 @@ async fn nobody_turns_off_every_way_they_have_themselves() -> laravel::Result<()
         assert_eq!(stored().await?, json!({}));
         // With another one she may.
         sets_up_email(&mut browser, &world).await;
-        save(&mut browser, &[("way_app", "")])
+        saves(&mut browser, &[("way_app", "")])
             .await
             .assert_redirect_to(SETTINGS);
         assert_eq!(stored().await?["way_app"], "");
@@ -508,7 +480,7 @@ async fn the_last_way_of_somebody_whose_role_needs_a_code_stays_until_a_code_cam
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await;
         sets_up_an_app(&mut browser).await;
-        save(&mut browser, &[("roles", &role("administrator").await?)])
+        saves(&mut browser, &[("roles", &role("administrator").await?)])
             .await
             .assert_redirect_to(SETTINGS);
         // Mail says it is ready, and nobody ever saw one arrive.
@@ -549,7 +521,7 @@ async fn a_way_that_was_turned_off_stays_off_while_its_package_is_away() -> lara
         settings(&json!({ "way_pager": "", "way_app": "" })).await?;
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await;
-        save(&mut browser, &[("way_app", "1")])
+        saves(&mut browser, &[("way_app", "1")])
             .await
             .assert_redirect_to(SETTINGS);
         let kept = stored().await?;
@@ -573,7 +545,7 @@ async fn settings_that_can_t_be_read_are_mended_with_one_s_own_role_named() -> l
         browser.sign_in(&ada).await;
         sets_up_an_app(&mut browser).await;
         settings(&json!({ "remember_days": "a week" })).await?;
-        save(&mut browser, &[("roles", &administrators), ("remember_days", "30")])
+        saves(&mut browser, &[("roles", &administrators), ("remember_days", "30")])
             .await
             .assert_redirect_to(SETTINGS);
         assert!(said(browser.last()).is_empty(), "{}", said(browser.last()));
@@ -625,7 +597,7 @@ async fn a_channel_that_never_answers_leaves_the_pages() -> laravel::Result<()> 
         let page = browser.page(SETTINGS).await.to_string();
         assert!(page.contains("couldn't say whether it can send right now"), "{page}");
         browser.section("/admin/profile").await;
-        save(&mut browser, &[("way_silent", "")])
+        saves(&mut browser, &[("way_silent", "")])
             .await
             .assert_redirect_to(SETTINGS);
         assert_eq!(stored().await?["way_silent"], "");

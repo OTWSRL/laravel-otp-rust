@@ -32,6 +32,8 @@ impl SignInStep for TwoStep {
                         "Two-step sign-in: this person's role must use a code, they set up no way of their own, and this \
                          site can't send them one by email, so their password alone let them in"
                     );
+                } else {
+                    people::needs_none(person, &state).await?;
                 }
                 return Ok(Ways::none());
             }

@@ -367,7 +367,7 @@ pub(crate) async fn check(person: &Person, way: &str, code: &str, visit: &Visit)
         return Ok(Checked::Wrong);
     }
     state.tries.forget().await?;
-    if let Some(address) = went_to.filter(|address| state.proved.as_ref() != Some(address)) {
+    if let Some(address) = went_to.filter(|address| !state.reached || state.proved.as_ref() != Some(address)) {
         people::proved(user, &address).await?;
     }
 

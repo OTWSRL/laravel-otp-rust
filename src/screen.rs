@@ -1,8 +1,11 @@
 //! The settings screen: Users → Two-step sign-in.
 
+use std::collections::BTreeSet;
+use std::marker::PhantomData;
+
 use laravel::db;
 use laravel::prelude::*;
-use otwdesign_admin::{Asks, Field, Group, Invalid, Person, SettingsScreen, Values, role_choices};
+use otwdesign_admin::{AdminUser, Asks, Field, Group, Invalid, Person, SettingsScreen, Values, role_choices};
 
 use crate::engine::{Asking, Ready};
 use crate::names::{APP, MANAGE_TWO_STEP};
@@ -10,16 +13,23 @@ use crate::rules::{
     DAYS_OFFERED, DEFAULT_MINUTES, DEFAULT_SETUP_LIMIT, MINUTES, MINUTES_OFFERED, MOST_SETUPS, REMEMBER, ROLES, Rules,
     SETUP_LIMIT, way_key,
 };
-use crate::{config, engine, store};
+use crate::{config, engine, people, store};
 
-pub(crate) struct Settings;
+/// The screen, for an application whose users are `U`.
+pub(crate) struct Settings<U>(PhantomData<fn() -> U>);
+
+impl<U> Settings<U> {
+    pub(crate) const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
 
 const NEEDS_A_WAY: &str = "You hold one of these roles, and have no way to get codes that works with these settings. Set \
                            one up on your Profile first: whoever makes the rule has to be able to get in themselves.";
 const TURNS_YOURS_OFF: &str = "This turns off every way you set up for yourself, and you'd be the first who can't get a \
                                code. Set another one up on your Profile first, or remove yours there.";
 
-impl SettingsScreen for Settings {
+impl<U: AdminUser> SettingsScreen for Settings<U> {
     fn slug(&self) -> &str {
         "two-step"
     }
@@ -134,17 +144,20 @@ impl SettingsScreen for Settings {
             Ok(rules) => rules,
             Err(invalid) => return Ok(Err(invalid)),
         };
-        if !names_a_role_of(&rules, by).await? {
-            return Ok(Ok(()));
+        if names_a_role_of(&rules, by).await? {
+            let state = store::state_under(engine::key(by)?, &rules).await?;
+            let own = engine::own(by, &state, &mut Asking::new()).await?;
+            if own.works.is_empty() {
+                return Ok(Err(Invalid::field(ROLES, NEEDS_A_WAY)));
+            }
         }
-        let state = store::state_under(engine::key(by)?, &rules).await?;
-        let own = engine::own(by, &state, &mut Asking::new()).await?;
+        // Whoever must use a code from now on gets it where they are reached today, whatever is changed
+        // before they sign in for the first time. Written here, in front of the lock, for there may be many.
+        let named = Rules::stored(&store::choices().await?).map_or_else(|_| BTreeSet::new(), |rules| rules.roles);
+        let new: Vec<String> = rules.roles.difference(&named).cloned().collect();
+        people::note_addresses::<U>(&new).await?;
 
-        Ok(if own.works.is_empty() {
-            Err(Invalid::field(ROLES, NEEDS_A_WAY))
-        } else {
-            Ok(())
-        })
+        Ok(Ok(()))
     }
 
     async fn save(&self, values: Values, by: &Person) -> laravel::Result<Result<(), Invalid>> {

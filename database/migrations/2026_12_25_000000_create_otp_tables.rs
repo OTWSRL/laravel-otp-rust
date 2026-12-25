@@ -25,9 +25,12 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.charset("utf8mb4");
             table.id();
             table.big_integer("user_id").unique();
-            // Where the codes go that are sent to the account's own address: the one a code proved,
-            // whatever the account says since. Text, because its length is the application's.
+            // Where the codes go that are sent to the account's own address: the one a code proved, or
+            // the one they had when they first needed codes, whatever the account says since. Text,
+            // because its length is the application's.
             table.text("address").nullable();
+            // Whether a code that was sent there came back.
+            table.boolean("reached").default(false);
             // A random text, another one from when this person's browsers are to be asked again.
             table.string("mark").length(32).nullable();
             // Which set-up they began last: only that one can be finished, and once.

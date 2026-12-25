@@ -21,6 +21,7 @@ async fn email_is_set_up_with_a_code_sent_there_and_sends_one_at_each_sign_in() 
         let sent = world.sent();
         assert_eq!((sent.len(), sent[0].to.as_str()), (1, "ada@example.test"));
         assert_eq!(sent[0].subject, "[Acme] Your code");
+        assert!(sent[0].private);
         assert!(sent[0].text.contains("It works for 10 minutes."), "{}", sent[0].text);
         assert!(!card.0.to_string().contains(&sent[0].code()));
         let confirm = card.button("confirm", "email").unwrap();
@@ -46,6 +47,7 @@ async fn email_is_set_up_with_a_code_sent_there_and_sends_one_at_each_sign_in() 
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].subject, "[Acme] Your sign-in code");
         assert!(sent[0].text.contains("someone else has your password"));
+        assert!(sent[0].private, "no log of the site's mails may keep a code");
         let page = next.page(CODE).await.to_string();
         assert!(
             page.contains("a•••@example.test") && !page.contains("ada@example.test"),
@@ -265,6 +267,73 @@ async fn without_a_mailer_that_reaches_people_email_is_no_way() -> laravel::Resu
         let card = browser.section("/admin/profile").await;
         assert!(card.row("Email").unwrap().contains("not in use on this site"));
         assert!(card.has("remove", "email"));
+
+        Ok(())
+    })
+    .await
+}
+
+/// Another package may send the application's mail, and it knows whether that works now: mail that was
+/// switched off is no mail, and one that can't be asked about isn't either. Neither is a way past the
+/// second step for somebody who has one, and only a certain "no" lets in somebody who never had one.
+#[laravel::test]
+async fn whoever_brings_the_mailer_says_whether_its_mail_reaches_people() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let eve = account("Eve", "editor").await?;
+        settings(&json!({ "roles": role("editor").await? })).await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        sets_up_email(&mut browser, &world).await;
+        app.travel(61.seconds());
+        world.told(1).await;
+
+        for says in [Says::No, Says::Fails, Says::Hangs] {
+            world.state().mail_says = says;
+            let mut next = Browser::new(&app);
+            next.sign_in(&ada).await.assert_redirect_to(CODE).assert_guest();
+            assert_eq!(next.ways().await, ["backup"], "{says:?}");
+            assert!(world.sent().is_empty(), "{says:?}");
+
+            let mut hers = Browser::new(&app);
+            let answer = hers.sign_in(&eve).await;
+            if says == Says::No {
+                answer.assert_authenticated_as(&eve);
+            } else {
+                answer.assert_guest();
+            }
+        }
+        world.state().mail_says = Says::Yes;
+        let mut next = Browser::new(&app);
+        next.sign_in(&ada).await.assert_redirect_to(CODE);
+        next.type_code("email", &world.code())
+            .await
+            .assert_authenticated_as(&ada);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Nobody is told of a change by a mail that reaches nobody, and the log says that nobody was. One that
+/// may or may not arrive is sent.
+#[laravel::test]
+async fn a_change_is_told_unless_mail_certainly_reaches_nobody() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        world.state().mail_says = Says::No;
+        sets_up_an_app(&mut browser).await;
+        world.told(0).await;
+        world.state().mail_says = Says::Fails;
+        browser.press_with_password("new_codes", json!({})).await;
+        let told = world.told(1).await;
+        assert!(!told[0].private, "there is nothing in it that lets anybody in");
 
         Ok(())
     })

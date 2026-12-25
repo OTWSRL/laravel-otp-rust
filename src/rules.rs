@@ -25,9 +25,16 @@ pub(crate) const DEFAULT_SETUP_LIMIT: usize = 100;
 /// The most codes an hour the ceiling can be raised to.
 pub(crate) const MOST_SETUPS: usize = 1000;
 
+const WAY: &str = "way_";
+
 /// The key of the box that turns a way on.
 pub(crate) fn way_key(way: &str) -> String {
-    format!("way_{way}")
+    format!("{WAY}{way}")
+}
+
+/// Whether `key` is that of such a box, for a channel the site has or once had.
+pub(crate) fn is_way(key: &str) -> bool {
+    key.starts_with(WAY)
 }
 
 /// What the settings say.
@@ -100,13 +107,18 @@ impl Rules {
                 .collect(),
             off: values
                 .iter()
-                .filter(|(key, value)| key.starts_with("way_") && *value != "1")
+                .filter(|(key, value)| is_way(key) && *value != "1")
                 .map(|(key, _)| key.clone())
                 .collect(),
             minutes,
             remember_days,
             setup_limit,
         })
+    }
+
+    /// The ways that are off, by the names they are stored under.
+    pub(crate) fn ways_off(&self) -> impl Iterator<Item = &str> {
+        self.off.iter().filter_map(|key| key.strip_prefix(WAY))
     }
 
     /// Whether `way` may be used: `app`, or a channel's id.

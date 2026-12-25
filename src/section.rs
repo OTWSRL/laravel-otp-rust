@@ -10,11 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::channel::{AnyChannel, Purpose};
 use crate::email::{self, Change};
-use crate::engine::{self, Required};
-use crate::names::{APP, EMAIL};
+use crate::engine::{self, Asking, Ready, Stand, Way};
+use crate::names::APP;
 use crate::sent::{self, Letter};
-use crate::store::{self, Kept, State};
-use crate::{config, totp};
+use crate::store::{self, Confirmed, Kept, NewCodes, State, Taken};
+use crate::{config, people, totp};
 
 pub(crate) struct TwoStep;
 
@@ -32,6 +32,10 @@ const TOO_LONG: &str = "That is too long for an address codes can go to.";
 /// The longest address that is kept, in bytes: what its column holds, whatever the letters.
 const LONGEST_ADDRESS: usize = 191;
 const NOT_IN_USE: &str = "Set up, but not in use on this site right now.";
+const TOO_MANY_CHANGES: &str = "You changed your two-step sign-in ten times within an hour, and were told of each by \
+                                email. Try again in an hour.";
+const NO_CODE_CAME_YET: &str = "Your role must sign in with a code, and this is your last way to get one. Set up another \
+                                way first. When it is Email, a code that arrives there shows that they reach you.";
 
 impl Section for TwoStep {
     fn id(&self) -> &str {
@@ -72,7 +76,7 @@ impl Section for TwoStep {
             (true, "remove") => remove(act).await,
             (true, "new_codes") => new_codes(act).await,
             (true, "forget") => forget(act).await,
-            (true, "back") => Ok(Answer::default()),
+            (true, "back") => back(act).await,
             (false, "reset") => reset(act).await,
             _ => Ok(Answer::refused(Invalid::form("There is no such button here."))),
         }
@@ -83,28 +87,31 @@ impl Section for TwoStep {
 
 /// Whether `channel` can be used here now. For a page: a channel that can't say is one that can't,
 /// and the page stands, with the button that removes it.
-async fn works(channel: &dyn AnyChannel, state: &State) -> bool {
-    if !state.rules.allows(channel.id()) {
-        return false;
-    }
-
-    channel.ready().await.unwrap_or_else(|error| {
-        tracing::error!(channel = channel.id(), %error, "Two-step sign-in: a channel couldn't say whether it can send");
-        false
-    })
+async fn works(channel: &dyn AnyChannel, state: &State, asking: &mut Asking) -> bool {
+    state.rules.allows(channel.id()) && asking.is_ready(channel).await == Ready::Yes
 }
 
 fn remove_button(way: &str) -> Button {
     Button::new("remove", "Remove").removes().with("way", way)
 }
 
+/// The account's address, when codes go to another one because no code has proved this one.
+fn unproved<'a>(about: &'a About, state: &State) -> Option<&'a str> {
+    let now = about.person().email();
+
+    state
+        .proved
+        .as_deref()
+        .filter(|proved| !people::same(proved, now))
+        .map(|_| now)
+}
+
 /// On one's own Profile.
 async fn own_card(about: &About, state: &State) -> laravel::Result<Card> {
-    let has = |id: &str| state.methods.iter().find(|method| method.id == id);
+    let mut asking = Asking::new();
     let (mut ways, mut in_use) = (Vec::new(), 0);
 
-    let app = state.rules.allows(APP);
-    match (has(APP), app) {
+    match (state.has(APP), state.rules.allows(APP)) {
         (Some(_), true) => {
             in_use += 1;
             ways.push((
@@ -121,30 +128,45 @@ async fn own_card(about: &About, state: &State) -> laravel::Result<Card> {
         )),
         (None, false) => {}
     }
-    let mut email_works = false;
     for channel in engine::registry().await?.channels() {
         let (id, label) = (channel.id(), channel.label().to_owned());
-        let works = works(&*channel, state).await;
-        email_works |= works && id == EMAIL;
-        let method = has(id);
+        let works = works(&*channel, state, &mut asking).await;
+        let method = state.has(id);
         let address = engine::address(
             &*channel,
             about.person(),
+            state,
             method.and_then(|method| method.address.as_deref()),
         );
         let shown = address.map(|address| channel.masked(&address));
+        // Codes for the account's address go on going to the one before, until a code proves this one.
+        let new = unproved(about, state)
+            .filter(|_| works && channel.asks_for().is_none())
+            .and_then(|new| channel.address(new).ok())
+            .map(|new| channel.masked(&new));
         match (method, works) {
             (Some(_), true) => {
                 in_use += 1;
                 let text = shown.map_or("On.".to_owned(), |to| format!("On: codes go to {to}."));
-                ways.push((label, text, Some(remove_button(id))));
+                ways.push((label.clone(), text, Some(remove_button(id))));
+                if let Some(new) = new {
+                    ways.push((
+                        format!("{label}: a new address"),
+                        format!(
+                            "Your account's address is {new} now. Codes go to the one before until a code shows that the new \
+                             one is yours."
+                        ),
+                        Some(Button::new("start", "Use the new address").with("way", id)),
+                    ));
+                }
             }
             (Some(_), false) => ways.push((label, NOT_IN_USE.to_owned(), Some(remove_button(id)))),
             (None, true) => {
-                let text = match (channel.asks_for().is_some(), shown) {
-                    (true, _) => "Codes go to an address you name.".to_owned(),
-                    (false, Some(to)) => format!("Codes go to {to}."),
-                    (false, None) => continue,
+                let text = match (channel.asks_for().is_some(), shown, new) {
+                    (true, ..) => "Codes go to an address you name.".to_owned(),
+                    (false, _, Some(new)) => format!("Codes go to {new}, once one shows that it is yours."),
+                    (false, Some(to), None) => format!("Codes go to {to}."),
+                    (false, None, None) => continue,
                 };
                 ways.push((label, text, Some(Button::new("start", "Set up").with("way", id))));
             }
@@ -158,15 +180,17 @@ async fn own_card(about: &About, state: &State) -> laravel::Result<Card> {
             "Two-step sign-in is switched off on this site for now: nobody is asked for a code.",
         ));
     }
-    card = card.text(if in_use > 0 {
-        "On: after your password, you're asked for a code."
-    } else if state.rules.roles.is_empty() || !is_required(about, state).await? {
-        "Off: you sign in with your password alone. Set up a way to get a code, so a stolen password isn't enough."
-    } else if email_works {
-        "Your role must sign in with a code. Until you set up a way of your own, codes are emailed to you."
+    if in_use > 0 {
+        card = card.text("On: after your password, you're asked for a code.");
     } else {
-        "Your role must sign in with a code. Set up a way to get one."
-    });
+        card = match engine::stand_with(about.person(), state, &mut asking).await? {
+            Stand::Closed(_) => card.notice(Notice::error(
+                "You need a code to sign in, and there is no way to get you one now. Set up a way before you sign out: \
+                 you couldn't sign in again.",
+            )),
+            stand => card.text(without_a_way(&stand, state)),
+        };
+    }
     for (label, text, button) in ways {
         card = card.row(label, text, button);
     }
@@ -204,11 +228,27 @@ async fn own_card(about: &About, state: &State) -> laravel::Result<Card> {
     })
 }
 
-async fn is_required(about: &About, state: &State) -> laravel::Result<bool> {
-    Ok(!matches!(engine::required(about.person(), state).await?, Required::No))
+/// How somebody signs in of whose own ways none works, in words for them.
+fn without_a_way(stand: &Stand, state: &State) -> &'static str {
+    match (stand, state.is_set_up()) {
+        (Stand::Asked { ways, .. }, _) if ways.is_empty() => {
+            "None of the ways you set up can be used right now: you sign in with a backup code. Set up another way."
+        }
+        (Stand::Asked { .. }, true) => {
+            "None of the ways you set up can be used right now, so codes are emailed to you. Set up another way."
+        }
+        (Stand::Asked { .. }, false) => {
+            "Your role must sign in with a code. Until you set up a way of your own, codes are emailed to you."
+        }
+        (Stand::Free { required: true }, _) => "Your role must sign in with a code. Set up a way to get one.",
+        _ => {
+            "Off: you sign in with your password alone. Set up a way to get a code, so a stolen password isn't enough."
+        }
+    }
 }
 
-/// On Edit User: what somebody has, and no address of theirs.
+/// On Edit User: what somebody has. The only address of theirs is one that isn't on their account any
+/// more, by a letter of it.
 async fn managed_card(about: &About, state: &State) -> laravel::Result<Card> {
     let registry = engine::registry().await?;
     let named: Vec<String> = state
@@ -224,29 +264,62 @@ async fn managed_card(about: &About, state: &State) -> laravel::Result<Card> {
             }
         })
         .collect();
+    let stand = engine::stand(about.person(), state).await?;
+    let mut card = Card::new();
+    let elsewhere = unproved(about, state).is_some();
+    if let Some(proved) = state.proved.as_deref().filter(|_| elsewhere) {
+        let still = email::usable(proved).map_or_else(
+            || "no code is emailed to them".to_owned(),
+            |address| format!("codes by email go to {} still", crate::channel::masked(&address)),
+        );
+        card = card.notice(Notice::error(format!(
+            "Their account's address was changed, and no code has shown that the new one is theirs: {still}. A reset sends \
+             them to the account's address from then on, so ask them first whether they changed it."
+        )));
+    }
     if named.is_empty() {
-        let text = match engine::required(about.person(), state).await? {
-            Required::No => "Off: they sign in with their password alone.",
-            Required::ByEmail(_) => {
-                "They set up no way of their own. Their role must use a code, so codes are emailed to them."
-            }
-            Required::ButNoMail => {
+        let text = match &stand {
+            Stand::Free { required: false } => "Off: they sign in with their password alone.",
+            Stand::Free { required: true } => {
                 "They set up no way of their own. Their role must use a code, and this site can't email them one: they sign \
                  in with their password alone."
             }
+            Stand::Asked { ways, .. } if ways.is_empty() => "They have backup codes and no way to get another code.",
+            Stand::Asked { .. } => {
+                "They set up no way of their own. Their role must use a code, so codes are emailed to them."
+            }
+            Stand::Closed(_) => {
+                "They set up no way of their own. Their role must use a code and none can be sent to them now: they can't \
+                 sign in."
+            }
         };
-        let card = Card::new().text(text);
+        card = card.text(text);
         // A browser of somebody who gets their codes by email is remembered too.
-        if state.browsers == 0 {
-            return Ok(card);
+        if state.browsers > 0 {
+            card = card.row("Remembered browsers", state.browsers.to_string(), None);
         }
+        let button = match (elsewhere, state.browsers) {
+            (true, _) => "Send codes to the account's address",
+            (false, 0) if state.backups_left == 0 => return Ok(card),
+            (false, 0) => "Reset two-step sign-in",
+            (false, _) => "Forget them",
+        };
 
-        return Ok(card
-            .row("Remembered browsers", state.browsers.to_string(), None)
-            .buttons([Button::new("reset", "Forget them").removes()]));
+        return Ok(card.buttons([Button::new("reset", button).removes()]));
+    }
+    let now = match &stand {
+        Stand::Asked { own: true, .. } => None,
+        Stand::Asked { ways, .. } if ways.is_empty() => {
+            Some("None of their ways can be used on this site now: they sign in with a backup code.")
+        }
+        Stand::Asked { .. } => Some("None of their ways can be used on this site now, so codes are emailed to them."),
+        _ => Some("None of their ways can be used on this site now, and they have no backup code: they can't sign in."),
+    };
+    if let Some(now) = now {
+        card = card.text(now);
     }
 
-    Ok(Card::new()
+    Ok(card
         .row("Set up", named.join(", "), None)
         .row("Backup codes", format!("{} left", state.backups_left), None)
         .row("Remembered browsers", state.browsers.to_string(), None)
@@ -270,11 +343,12 @@ fn codes_card(codes: Vec<String>) -> Card {
 
 // ── What is being set up ────────────────────────────────────────────────────────────────────
 
-/// A way somebody has begun to set up. Nothing of it is stored until a code proved it: it goes to
-/// the page they do it on and comes back, encrypted with the application's key, and only this
-/// person can finish it, for half an hour.
+/// A way somebody has begun to set up. Nothing of it is stored but its name until a code proved it: it
+/// goes to the page they do it on and comes back, encrypted with the application's key. Only this
+/// person can finish it, for half an hour, once, and until they call it off or begin another.
 #[derive(Serialize, Deserialize)]
 struct Begun {
+    name: String,
     user: i64,
     way: String,
     /// The app's secret, or where the codes go.
@@ -282,8 +356,10 @@ struct Begun {
     until: i64,
 }
 
-fn seal(user: i64, way: &str, what: &str) -> laravel::Result<String> {
+/// Begins a set-up, in the place of any before it.
+async fn begin(user: i64, way: &str, what: &str) -> laravel::Result<String> {
     laravel::crypt::encrypt(&Begun {
+        name: people::begins(user).await?,
         user,
         way: way.to_owned(),
         what: what.to_owned(),
@@ -291,10 +367,19 @@ fn seal(user: i64, way: &str, what: &str) -> laravel::Result<String> {
     })
 }
 
-fn unseal(act: &Act, user: i64, way: &str) -> Option<String> {
+/// What was begun, when it is the last this person began and may be finished still.
+fn begun(act: &Act, user: i64, state: &State, way: &str) -> Option<Begun> {
     let begun: Begun = laravel::crypt::decrypt(act.value("begun")).ok()?;
+    let theirs = begun.user == user && begun.way == way && begun.until > store::now().as_second();
 
-    (begun.user == user && begun.way == way && begun.until > store::now().as_second()).then_some(begun.what)
+    (theirs && state.begun.as_ref() == Some(&begun.name)).then_some(begun)
+}
+
+/// "Cancel", and "I've saved them" under the backup codes: what was begun can't be finished after it.
+async fn back(act: &Act) -> laravel::Result<Answer> {
+    people::calls_off(engine::key(act.about().person())?).await?;
+
+    Ok(Answer::default())
 }
 
 async fn start_app(act: &Act) -> laravel::Result<Answer> {
@@ -304,7 +389,7 @@ async fn start_app(act: &Act) -> laravel::Result<Answer> {
     if !state.rules.allows(APP) {
         return Ok(Answer::refused(Invalid::form(NOT_HERE)));
     }
-    if state.methods.iter().any(|method| method.id == APP) {
+    if state.has(APP).is_some() {
         return Ok(already(APP_LABEL));
     }
     let secret = totp::new_secret()?;
@@ -329,7 +414,7 @@ async fn start_app(act: &Act) -> laravel::Result<Answer> {
         .buttons([
             Button::new("confirm_app", "Turn on")
                 .primary()
-                .with("begun", seal(user, APP, &secret)?),
+                .with("begun", begin(user, APP, &secret).await?),
             Button::new("back", "Cancel"),
         ]);
 
@@ -338,16 +423,27 @@ async fn start_app(act: &Act) -> laravel::Result<Answer> {
 
 async fn confirm_app(act: &Act) -> laravel::Result<Answer> {
     let user = engine::key(act.about().person())?;
-    let Some(secret) = unseal(act, user, APP) else {
+    let state = store::state(user, None).await?;
+    if state.has(APP).is_some() {
+        return Ok(already(APP_LABEL));
+    }
+    let Some(begun) = begun(act, user, &state, APP) else {
         return Ok(Answer::refused(Invalid::form(START_AGAIN)));
     };
-    let Some(step) = totp::step(&secret, &digits(act), store::now())? else {
+    let Some(step) = totp::step(&begun.what, &digits(act), store::now())? else {
         return Ok(Answer::refused(Invalid::field("code", WRONG_APP_CODE)));
     };
-    let secret = laravel::crypt::encrypt_string(&secret)?;
+    let way = Confirmed {
+        method: APP.to_owned(),
+        secret: Some(laravel::crypt::encrypt_string(&begun.what)?),
+        address: None,
+        proved: None,
+        // The step this code was of is used, so the same code signs nobody in after it.
+        last_step: Some(step),
+        begun: begun.name,
+    };
 
-    // The step this code was of is used, so the same code signs nobody in after it.
-    keep(act, user, APP, APP_LABEL, Some(secret), None, Some(step)).await
+    keep(act, user, APP_LABEL, way).await
 }
 
 /// The code that was typed, without the space an app or a mail shows in its middle.
@@ -361,15 +457,19 @@ fn already(label: &str) -> Answer {
     )))
 }
 
-/// The channel an action names, when the site has it and it works. An error of the channel's own
-/// is passed on: nothing was done.
+/// The channel an action names, when the site has it and it works.
 async fn named(act: &Act, state: &State) -> laravel::Result<Option<Arc<dyn AnyChannel>>> {
-    let id = act.value("way");
-    let Some(channel) = engine::registry().await?.find(id).filter(|_| state.rules.allows(id)) else {
+    let Some(channel) = engine::registry().await?.find(act.value("way")) else {
         return Ok(None);
     };
 
-    Ok(channel.ready().await?.then_some(channel))
+    Ok(works(&*channel, state, &mut Asking::new()).await.then_some(channel))
+}
+
+/// Whether there is nothing left to set up for `channel`: they have it, and its codes don't go to an
+/// address their account no longer has.
+fn is_done(act: &Act, state: &State, channel: &dyn AnyChannel) -> bool {
+    state.has(channel.id()).is_some() && (channel.asks_for().is_some() || unproved(act.about(), state).is_none())
 }
 
 /// The first press on a channel: its field, when it asks for an address, or a code at once.
@@ -403,14 +503,16 @@ async fn send(act: &Act) -> laravel::Result<Answer> {
     let Some(channel) = named(act, &state).await? else {
         return Ok(Answer::refused(Invalid::form(NOT_HERE)));
     };
-    if state.methods.iter().any(|method| method.id == channel.id()) {
+    if is_done(act, &state, &*channel) {
         return Ok(already(channel.label()));
     }
     let field = channel.asks_for();
     let typed = match &field {
         None => person.email().to_owned(),
         // "Send a new code" types nothing: it is the address that was named.
-        Some(field) => unseal(act, user, channel.id()).unwrap_or_else(|| act.value(&field.key).to_owned()),
+        Some(field) => {
+            begun(act, user, &state, channel.id()).map_or_else(|| act.value(&field.key).to_owned(), |begun| begun.what)
+        }
     };
     let kept = channel.address(&typed).and_then(|address| {
         // The account's own isn't written down, so its length is the application's.
@@ -430,11 +532,12 @@ async fn send(act: &Act) -> laravel::Result<Answer> {
         channel: &*channel,
         address: &address,
         purpose: Purpose::SetUp,
+        known: false,
     };
-    if let Err(refusal) = sent::send(letter).await? {
+    if let Err(refusal) = sent::send(person, letter).await? {
         return Ok(Answer::refused(Invalid::form(refusal)));
     }
-    let begun = seal(user, channel.id(), &address)?;
+    let begun = begin(user, channel.id(), &address).await?;
     let card = Card::new()
         .text(format!(
             "We sent a code to {}. Enter it to turn this on.",
@@ -461,50 +564,65 @@ async fn confirm(act: &Act) -> laravel::Result<Answer> {
     let Some(channel) = named(act, &state).await? else {
         return Ok(Answer::refused(Invalid::form(NOT_HERE)));
     };
-    let Some(address) = unseal(act, user, channel.id()) else {
+    if is_done(act, &state, &*channel) {
+        return Ok(already(channel.label()));
+    }
+    let Some(begun) = begun(act, user, &state, channel.id()) else {
         return Ok(Answer::refused(Invalid::form(START_AGAIN)));
     };
     let letter = Letter {
         user,
         channel: &*channel,
-        address: &address,
+        address: &begun.what,
         purpose: Purpose::SetUp,
+        known: false,
     };
     // Outside the change, which is undone when it is refused: a wrong try stays counted.
-    if !sent::redeem(&letter, &digits(act)).await? {
+    if !sent::redeem(&letter, &digits(act), None).await? {
         return Ok(Answer::refused(Invalid::field("code", WRONG_SENT_CODE)));
     }
-    // The address of the account is not written down: it is the one the account has at the time.
-    let named = channel.asks_for().map(|_| address.clone());
+    // An address they named is this way's own. The account's is the person's, for every code that goes
+    // there.
+    let (address, proved) = match channel.asks_for() {
+        Some(_) => (Some(begun.what), None),
+        None => (None, Some(begun.what)),
+    };
+    let way = Confirmed {
+        method: channel.id().to_owned(),
+        secret: None,
+        address,
+        proved,
+        last_step: None,
+        begun: begun.name,
+    };
 
-    keep(act, user, channel.id(), channel.label(), None, named, None).await
+    keep(act, user, channel.label(), way).await
 }
 
 /// Keeps a way that a code proved, and shows the backup codes that came with a first one.
-async fn keep(
-    act: &Act,
-    user: i64,
-    way: &str,
-    label: &str,
-    secret: Option<String>,
-    address: Option<String>,
-    step: Option<i64>,
-) -> laravel::Result<Answer> {
-    let to = act.about().person().email().to_owned();
-    let (way, name) = (way.to_owned(), label.to_owned());
+async fn keep(act: &Act, user: i64, label: &str, way: Confirmed) -> laravel::Result<Answer> {
+    let (email, name) = (act.about().person().email().to_owned(), label.to_owned());
     let kept = act
         .change(async move {
-            let kept = store::add(user, &way, secret, address, step).await?;
-            if matches!(kept, Kept::New(_)) {
-                email::tell(user, to, Change::Added(name)).await?;
+            // Whoever had the codes until now is told of it, and not the address that is new.
+            let to = people::notices_go_to(user, &email).await?;
+            let kept = store::add(user, way).await?;
+            match &kept {
+                Kept::New(_) => email::tell(user, to, Change::Added(name)).await?,
+                Kept::Moved => email::tell(user, to, Change::Moved).await?,
+                _ => {}
             }
 
             Ok(kept)
         })
         .await?;
+    let refused = |why: &str| Ok(Answer::refused(Invalid::form(why)));
     let codes = match kept {
         Kept::Already => return Ok(already(label)),
-        Kept::Off => return Ok(Answer::refused(Invalid::form(NOT_HERE))),
+        Kept::Off => return refused(NOT_HERE),
+        Kept::CalledOff => return refused(START_AGAIN),
+        Kept::TooMany => return refused(TOO_MANY_CHANGES),
+        Kept::Moved => return Ok(Answer::done("Codes go to your account's new address from now on.").passed()),
         Kept::New(codes) => codes,
     };
     let done = format!("{label} is on: you're asked for a code from the next time you sign in.");
@@ -514,6 +632,30 @@ async fn keep(
         Answer::done(done).passed()
     } else {
         Answer::show(codes_card(codes)).say(Notice::success(done)).passed()
+    })
+}
+
+/// Whether somebody may be left without a way of their own. Where a role of theirs must use a code,
+/// their codes go to their account's address then, so one has to have come there: else nobody knows that
+/// they can sign in again, and the one who made the rule may be the only one who could take it back.
+async fn may_go_without(act: &Act, state: &State) -> laravel::Result<bool> {
+    let person = act.about().person();
+    if !engine::must_use_a_code(person, state).await? {
+        return Ok(true);
+    }
+    let nothing = State {
+        methods: Vec::new(),
+        backups_left: 0,
+        ..state.clone()
+    };
+
+    Ok(match engine::stand(person, &nothing).await? {
+        Stand::Free { .. } => true,
+        Stand::Asked { ways, .. } => ways.iter().any(|way| {
+            matches!(way, Way::Channel { address, .. } if state.proved.as_ref() == Some(address))
+                && unproved(act.about(), state).is_none()
+        }),
+        Stand::Closed(_) => false,
     })
 }
 
@@ -531,48 +673,54 @@ async fn remove(act: &Act) -> laravel::Result<Answer> {
             .find(&way)
             .map_or_else(|| way.clone(), |channel| channel.label().to_owned())
     };
-    let (to, name, taken) = (person.email().to_owned(), label.clone(), way.clone());
+    let last = may_go_without(act, &store::state(user, None).await?).await?;
+    let (email, name, taken) = (person.email().to_owned(), label.clone(), way.clone());
     let removed = act
         .change(async move {
-            let removed = store::remove(user, &taken).await?;
-            if removed {
+            let removed = store::remove(user, &taken, last).await?;
+            if matches!(removed, Taken::Gone) {
+                let to = people::notices_go_to(user, &email).await?;
                 email::tell(user, to, Change::Removed(name)).await?;
             }
 
             Ok(removed)
         })
         .await?;
-    if !removed {
-        return Ok(Answer::refused(Invalid::form(
-            "That way isn't set up. Reload the page to see what is.",
-        )));
-    }
+    let why = match removed {
+        Taken::Gone => return Ok(Answer::done(format!("{label} was removed from your sign-in."))),
+        Taken::NotThere => "That way isn't set up. Reload the page to see what is.",
+        Taken::TheirLast => NO_CODE_CAME_YET,
+        Taken::TooMany => TOO_MANY_CHANGES,
+    };
 
-    Ok(Answer::done(format!("{label} was removed from your sign-in.")))
+    Ok(Answer::refused(Invalid::form(why)))
 }
 
 async fn new_codes(act: &Act) -> laravel::Result<Answer> {
     let person = act.about().person();
-    let (user, to) = (engine::key(person)?, person.email().to_owned());
-    let codes = act
+    let (user, email) = (engine::key(person)?, person.email().to_owned());
+    let made = act
         .change(async move {
-            let codes = store::new_backup_codes(user).await?;
-            if codes.is_some() {
+            let made = store::new_backup_codes(user).await?;
+            if matches!(made, NewCodes::Made(_)) {
+                let to = people::notices_go_to(user, &email).await?;
                 email::tell(user, to, Change::NewBackupCodes).await?;
             }
 
-            Ok(codes)
+            Ok(made)
         })
         .await?;
-    let Some(codes) = codes else {
-        return Ok(Answer::refused(Invalid::form(
-            "Set up a way to get codes first: backup codes stand in for it.",
-        )));
+    let why = match made {
+        NewCodes::Made(codes) => {
+            return Ok(Answer::show(codes_card(codes)).say(Notice::success(
+                "You have new backup codes. The old ones stopped working.",
+            )));
+        }
+        NewCodes::NoWay => "Set up a way to get codes first: backup codes stand in for it.",
+        NewCodes::TooMany => TOO_MANY_CHANGES,
     };
 
-    Ok(Answer::show(codes_card(codes)).say(Notice::success(
-        "You have new backup codes. The old ones stopped working.",
-    )))
+    Ok(Answer::refused(Invalid::form(why)))
 }
 
 async fn forget(act: &Act) -> laravel::Result<Answer> {
@@ -585,15 +733,9 @@ async fn forget(act: &Act) -> laravel::Result<Answer> {
 /// A manager's reset of somebody who can't get in any more.
 async fn reset(act: &Act) -> laravel::Result<Answer> {
     let person = act.about().person();
-    let (user, to) = (engine::key(person)?, person.email().to_owned());
-    act.change(async move {
-        if store::forget(user).await?.set_up {
-            email::tell(user, to, Change::Reset).await?;
-        }
-
-        Ok(())
-    })
-    .await?;
+    let (user, email) = (engine::key(person)?, person.email().to_owned());
+    act.change(async move { crate::reset::reset(user, &email).await.map(|_| ()) })
+        .await?;
 
     Ok(Answer::done(format!(
         "Two-step sign-in was reset for {}.",

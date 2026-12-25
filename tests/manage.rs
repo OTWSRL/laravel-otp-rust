@@ -11,6 +11,8 @@ use serde_json::json;
 use spatie_permission::HasRoles;
 
 const TABLES: [&str; 4] = ["otp_methods", "otp_backup_codes", "otp_browsers", "otp_codes"];
+/// What is kept beside those: a reset leaves of them what asks the person's browsers again.
+const MORE: [&str; 2] = ["otp_people", "otp_tries"];
 
 /// `account` with an app, email, a remembered browser and a code that was sent.
 async fn with_everything(app: &laravel::Application, world: &World, account: &Account) -> laravel::Result<()> {
@@ -25,10 +27,14 @@ async fn with_everything(app: &laravel::Application, world: &World, account: &Ac
         .post(CODE, &[("way", "backup"), ("code", &codes[0]), ("trust", "1")])
         .await
         .assert_authenticated_as(account);
-    for table in TABLES {
+    let mut wrong = Browser::new(app);
+    wrong.sign_in(account).await;
+    wrong.type_code("app", "000000").await.assert_guest();
+    for table in TABLES.into_iter().chain(MORE) {
         assert!(theirs(table, account).await? > 0, "{table}");
     }
-    world.arrived();
+    // Two ways, and a backup code.
+    world.told(3).await;
 
     Ok(())
 }
@@ -68,8 +74,8 @@ async fn a_manager_resets_somebody_who_can_t_get_in() -> laravel::Result<()> {
             assert_eq!(theirs(table, &eve).await?, 0, "{table}");
             assert!(theirs(table, &ben).await? > 0, "{table}: his are his");
         }
-        let told = world.arrived();
-        assert_eq!((told.len(), told[0].to.as_str()), (1, "eve@example.test"));
+        let told = world.told(1).await;
+        assert_eq!(told[0].to, "eve@example.test");
         assert_eq!(told[0].subject, "[Acme] Your two-step sign-in was reset");
         assert!(
             done.card()
@@ -130,7 +136,7 @@ async fn somebody_who_doesn_t_manage_users_resets_nobody() -> laravel::Result<()
         let answer = manager.press_at_with_password(&reset, json!({})).await;
         assert!([403, 422].contains(&answer.status), "{answer:?}");
         assert_eq!(theirs("otp_methods", &ada).await?, 2);
-        assert!(world.arrived().is_empty());
+        world.told(0).await;
 
         Ok(())
     })
@@ -188,7 +194,7 @@ async fn deleting_somebody_takes_their_rows_with_them() -> laravel::Result<()> {
             )
             .await;
         assert!(Account::find(eve.id).await?.is_none(), "{}", said(browser.last()));
-        for table in TABLES {
+        for table in TABLES.into_iter().chain(MORE) {
             assert_eq!(theirs(table, &eve).await?, 0, "{table}");
             assert!(theirs(table, &ben).await? > 0, "{table}");
         }
@@ -255,11 +261,11 @@ async fn the_console_resets_one_person_by_id_or_by_address() -> laravel::Result<
     .await?;
     let said = run(&ada.id.to_string(), 0).await;
     assert!(said.contains("There was nothing to reset."), "{said}");
-    assert!(world.arrived().is_empty());
+    world.told(0).await;
 
     let said = run(&eve.id.to_string(), 0).await;
     assert!(said.contains(&format!("The two-step sign-in of the user {} was reset.", eve.id)));
-    assert_eq!(world.arrived()[0].to, "eve@example.test");
+    assert_eq!(world.told(1).await[0].to, "eve@example.test");
     app.scope(async || {
         for table in TABLES {
             assert_eq!(theirs(table, &eve).await?, 0, "{table}");
@@ -275,7 +281,7 @@ async fn the_console_resets_one_person_by_id_or_by_address() -> laravel::Result<
     run("Ben@Example.test", 1).await;
     run(&ben.id.to_string(), 0).await;
     app.scope(async || {
-        for table in TABLES {
+        for table in TABLES.into_iter().chain(MORE) {
             assert_eq!(theirs(table, &ben).await?, 0, "{table}");
         }
 
@@ -306,4 +312,74 @@ async fn switched_off_it_asks_nobody_and_keeps_everything() -> laravel::Result<(
         Ok(())
     })
     .await
+}
+
+/// Somebody the application keeps out of the Users screen signs in all the same, and nobody can reset
+/// them there: the console is all there is.
+#[laravel::test]
+async fn the_console_resets_somebody_who_is_not_on_the_users_screen() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    let (eve, ben) = app
+        .scope(async || {
+            let people = (
+                account("Eve", "administrator").await?,
+                account("Ben", "administrator").await?,
+            );
+            db::table("accounts").update(db::values! { staff: true }).await?;
+            for person in [&people.0, &people.1] {
+                with_everything(&app, &world, person).await?;
+            }
+
+            Ok::<_, laravel::Error>(people)
+        })
+        .await?;
+    for (named, account) in [("Eve@example.test".to_owned(), &eve), (ben.id.to_string(), &ben)] {
+        app.command(&format!("otp:reset {named}")).await.assert_successful();
+        assert_eq!(world.told(1).await[0].to, account.email);
+        app.scope(async || {
+            for table in TABLES {
+                assert_eq!(theirs(table, account).await?, 0, "{table}");
+            }
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Codes went to the address from before a change. After a reset they go to the one of the account, so
+/// whoever types the command is told, and so are both addresses.
+#[laravel::test]
+async fn the_console_says_that_codes_go_elsewhere_from_now_on() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let eve = account("Eve", "editor").await?;
+        with_everything(&app, &world, &eve).await?;
+        let mut own = Browser::new(&app);
+        own.get(&format!("/own-sign-in/{}", eve.id)).await.assert_ok();
+        own.post("/own-profile", &[("email", "mallory@elsewhere.test")])
+            .await
+            .assert_ok();
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    let ran = app.command("otp:reset mallory@elsewhere.test").await;
+    ran.assert_successful();
+    let said = format!("{} {}", ran.output(), ran.error_output());
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(said.contains("make sure that it is theirs"), "{said}");
+    assert!(
+        said.contains("e•••@example.test") && said.contains("m•••@elsewhere.test"),
+        "{said}"
+    );
+    let mut told: Vec<String> = world.told(2).await.into_iter().map(|one| one.to).collect();
+    told.sort();
+    assert_eq!(told, ["eve@example.test", "mallory@elsewhere.test"]);
+
+    Ok(())
 }

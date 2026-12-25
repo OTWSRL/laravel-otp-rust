@@ -19,6 +19,7 @@ mod config;
 mod email;
 mod engine;
 mod names;
+mod people;
 mod reset;
 mod rules;
 mod screen;
@@ -28,6 +29,7 @@ mod sent;
 mod step;
 mod store;
 mod totp;
+mod tries;
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -75,7 +77,10 @@ impl<U: AdminUser> ServiceProvider for OtpServiceProvider<U> {
         admin.section(section::TwoStep);
         admin.settings(screen::Settings).under("users");
         app.commands().add::<reset::Reset<U>>();
-        app.events().listen_at_dispatch(reset::goes_with::<U>);
+        app.events()
+            .listen_at_dispatch(reset::goes_with::<U>)
+            .listen_at_dispatch(people::address_changed::<U>)
+            .listen_at_dispatch(people::address_given::<U>);
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {

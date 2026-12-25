@@ -1,9 +1,10 @@
 //! The step after the password: this package's answers to what the admin asks at a sign-in.
 
-use otwdesign_admin::{Person, Sending, SignInStep, Visit, Way, Ways};
+use otwdesign_admin::{Checked, Person, Sending, SignInStep, Visit, Way, Ways};
 
+use crate::engine::Stand;
 use crate::names::{APP, BACKUP};
-use crate::{engine, store};
+use crate::{engine, people, store};
 
 pub(crate) struct TwoStep;
 
@@ -13,42 +14,63 @@ impl SignInStep for TwoStep {
     }
 
     /// One statement. A second, of the person's roles, only where a role must use a code and they
-    /// have no way of their own.
+    /// have set nothing up.
     async fn ways(&self, person: &Person, visit: &Visit) -> laravel::Result<Ways> {
         if engine::switched_off() {
             return Ok(Ways::none());
         }
-        let state = store::state(engine::key(person)?, visit.browser()).await?;
+        let state = store::state(engine::key(person)?, Some(visit)).await?;
         let days = state.rules.remember_days;
         if state.known && days > 0 {
             return Ok(Ways::none());
         }
-        let (ways, own) = engine::ways(person, &state).await?;
+        let (ways, out) = match engine::stand(person, &state).await? {
+            Stand::Free { required } => {
+                if required {
+                    tracing::warn!(
+                        user = person.id(),
+                        "Two-step sign-in: this person's role must use a code, they set up no way of their own, and this \
+                         site can't send them one by email, so their password alone let them in"
+                    );
+                }
+                return Ok(Ways::none());
+            }
+            Stand::Closed(why) => return Ok(Ways::closed(why)),
+            Stand::Asked { ways, out, .. } => (ways, out),
+        };
         let mut ways: Vec<Way> = ways.iter().map(offered).collect();
-        if own && state.backups_left > 0 {
-            ways.push(Way::new(
-                BACKUP,
-                "Backup code",
-                "Enter one of your backup codes. Each works once.",
-            ));
+        if state.backups_left > 0 {
+            ways.push(
+                Way::new(
+                    BACKUP,
+                    "Backup code",
+                    "Enter one of your backup codes. Each works once.",
+                )
+                .beyond_guessing(),
+            );
         }
+        let ways = Ways::of(ways).remember_for(days);
 
-        Ok(Ways::of(ways).remember_for(days))
-    }
-
-    async fn send(&self, person: &Person, way: &str) -> laravel::Result<Sending> {
-        Ok(match engine::send(person, way).await? {
-            Ok(()) => Sending::Sent,
-            Err(refusal) => Sending::Refused(refusal.to_owned()),
+        Ok(match out {
+            Some(out) => ways.say(out),
+            None => ways,
         })
     }
 
-    async fn check(&self, person: &Person, way: &str, code: &str) -> laravel::Result<bool> {
-        engine::check(person, way, code).await
+    async fn send(&self, person: &Person, way: &str, visit: &Visit) -> laravel::Result<Sending> {
+        engine::send(person, way, visit).await
+    }
+
+    async fn check(&self, person: &Person, way: &str, code: &str, visit: &Visit) -> laravel::Result<Checked> {
+        engine::check(person, way, code, visit).await
     }
 
     async fn remember(&self, person: &Person, browser: &str, days: u16) -> laravel::Result<()> {
-        store::remember(engine::key(person)?, browser, days).await
+        store::remember(person, engine::key(person)?, browser, days).await
+    }
+
+    async fn mark(&self, person: &Person) -> laravel::Result<String> {
+        people::mark(engine::key(person)?).await
     }
 }
 

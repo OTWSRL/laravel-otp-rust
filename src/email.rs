@@ -7,6 +7,7 @@ use laravel::mail::{self, Message as Mailed};
 use crate::channel::{Channel, Message, Purpose};
 use crate::config;
 use crate::names::EMAIL;
+use crate::secrets::without;
 
 /// Codes by email, to the address of the account, through the application's own mail.
 pub(crate) struct Email;
@@ -20,16 +21,14 @@ impl Channel for Email {
         "Email"
     }
 
-    /// One address however it is written: a letter's size tells no two inboxes apart.
+    /// As the account has it: which letters are the same is for the service that has the inbox.
     fn address(&self, typed: &str) -> Result<String, String> {
-        let address = typed.trim().to_lowercase();
-        let whole = address
-            .split_once('@')
-            .is_some_and(|(name, host)| !name.is_empty() && !host.is_empty());
+        usable(typed).ok_or_else(|| "Your account has no email address a code can go to.".to_owned())
+    }
 
-        whole
-            .then_some(address)
-            .ok_or_else(|| "Your account has no email address a code can go to.".to_owned())
+    /// The size of a plain letter tells no two inboxes apart. Of any other letter it may.
+    fn counted_as(&self, address: &str) -> String {
+        address.to_ascii_lowercase()
     }
 
     async fn ready(&self) -> laravel::Result<bool> {
@@ -57,6 +56,14 @@ impl Channel for Email {
 
         Ok(())
     }
+}
+
+/// The address in `text`, when mail can go to one.
+pub(crate) fn usable(text: &str) -> Option<String> {
+    let address = text.trim();
+    let (name, host) = address.split_once('@')?;
+
+    (!name.is_empty() && !host.is_empty()).then(|| address.to_owned())
 }
 
 /// Whether the application's mail goes to people. The `log` mailer, which a new application starts
@@ -91,6 +98,10 @@ pub(crate) enum Change {
     /// A backup code was used, and how many are left.
     BackupUsed(usize),
     NewBackupCodes,
+    /// Codes for the account's address go to another one from now on.
+    Moved,
+    /// Wrong codes in a row, after the right password.
+    WrongCodes,
     Reset,
 }
 
@@ -116,6 +127,16 @@ impl Change {
                 "New backup codes were made",
                 format!("New backup codes were made for your account; the old ones no longer work. {IF_NOT_YOU}"),
             ),
+            Self::Moved => (
+                "Your sign-in codes go to another address",
+                format!("Codes for signing in to your account are no longer sent to this address. {IF_NOT_YOU}"),
+            ),
+            Self::WrongCodes => (
+                "Somebody typed wrong codes for your account",
+                "Somebody signed in with your password and typed several wrong codes. They didn't get in. If this wasn't \
+                 you, they know your password: change it now."
+                    .to_owned(),
+            ),
             Self::Reset => (
                 "Your two-step sign-in was reset",
                 format!(
@@ -132,6 +153,9 @@ impl Change {
 /// Inside a transaction it waits for the commit, and is dropped with a change that wasn't kept. It
 /// never undoes one: the change is made and the person sees it, so a mail that can't be queued is
 /// said in the log, by the person's id and without the address.
+///
+/// Nobody waits for it: on the `sync` queue the mail goes out while it is queued, and a slow mail
+/// service would hold the change's place, which everybody's changes share.
 pub(crate) async fn tell(user: i64, to: String, change: Change) -> laravel::Result<()> {
     db::after_commit(async move || {
         if !sends_mail(&laravel::config().mail) {
@@ -141,22 +165,32 @@ pub(crate) async fn tell(user: i64, to: String, change: Change) -> laravel::Resu
             );
             return Ok(());
         }
-        let (subject, text) = change.words();
-        let mailed = Mailed::new()
-            .subject(format!("[{}] {subject}", config::site()))
-            .text(text);
-        if let Err(error) = mail::to(to.as_str()).queue(mailed).await {
-            let error = format!("{error:#}").replace(&to, "…");
-            tracing::error!(
-                user,
-                error,
-                "Two-step sign-in: the mail about a change to somebody's sign-in couldn't be queued"
-            );
+        let queued = laravel::task::background(async move {
+            let (subject, text) = change.words();
+            let mailed = Mailed::new()
+                .subject(format!("[{}] {subject}", config::site()))
+                .text(text);
+            if let Err(error) = mail::to(to.as_str()).queue(mailed).await {
+                not_told(user, &without(&format!("{error:#}"), &[&to]));
+            }
+
+            Ok(())
+        });
+        if let Err(error) = queued {
+            not_told(user, &format!("{error:#}"));
         }
 
         Ok(())
     })
     .await
+}
+
+fn not_told(user: i64, error: &str) {
+    tracing::error!(
+        user,
+        error,
+        "Two-step sign-in: the mail about a change to somebody's sign-in couldn't be queued"
+    );
 }
 
 #[cfg(test)]
@@ -199,8 +233,14 @@ mod tests {
     }
 
     #[test]
-    fn an_address_is_one_however_it_is_written() {
-        assert_eq!(Email.address(" Ada@Example.COM ").unwrap(), "ada@example.com");
+    fn an_address_is_sent_to_as_it_is_and_counted_as_one() {
+        assert_eq!(Email.address(" Ada@Example.COM ").unwrap(), "Ada@Example.COM");
+        assert_eq!(Email.counted_as("Ada@Example.COM"), "ada@example.com");
+        // The Kelvin sign is another letter than a K, and another inbox.
+        assert_ne!(
+            Email.counted_as("\u{212A}im@example.com"),
+            Email.counted_as("kim@example.com")
+        );
         for none in ["", "ada", "@example.com", "ada@"] {
             assert!(Email.address(none).is_err(), "{none}");
         }

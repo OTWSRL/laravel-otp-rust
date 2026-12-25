@@ -1,8 +1,10 @@
 //! The settings screen: Users → Two-step sign-in.
 
+use laravel::db;
 use laravel::prelude::*;
-use otwdesign_admin::{Field, Group, Invalid, Person, SettingsScreen, Values, role_choices};
+use otwdesign_admin::{Asks, Field, Group, Invalid, Person, SettingsScreen, Values, role_choices};
 
+use crate::engine::{Asking, Ready};
 use crate::names::{APP, MANAGE_TWO_STEP};
 use crate::rules::{
     DAYS_OFFERED, DEFAULT_MINUTES, DEFAULT_SETUP_LIMIT, MINUTES, MINUTES_OFFERED, MOST_SETUPS, REMEMBER, ROLES, Rules,
@@ -14,6 +16,8 @@ pub(crate) struct Settings;
 
 const NEEDS_A_WAY: &str = "You hold one of these roles, and have no way to get codes that works with these settings. Set \
                            one up on your Profile first: whoever makes the rule has to be able to get in themselves.";
+const TURNS_YOURS_OFF: &str = "This turns off every way you set up for yourself, and you'd be the first who can't get a \
+                               code. Set another one up on your Profile first, or remove yours there.";
 
 impl SettingsScreen for Settings {
     fn slug(&self) -> &str {
@@ -33,6 +37,11 @@ impl SettingsScreen for Settings {
         true
     }
 
+    /// Each time, as somebody who removes a way of their own is asked: this turns off everybody's.
+    fn asks(&self) -> Asks {
+        Asks::EachTime
+    }
+
     async fn groups(&self, request: &Request) -> laravel::Result<Vec<Group>> {
         let mut who = Group::new("Who must use a code").field(
             Field::checklist(ROLES, "Roles that must use a code", role_choices(request).await?).help(
@@ -47,18 +56,21 @@ impl SettingsScreen for Settings {
             );
         }
 
-        let mut ways =
-            Group::new("Ways to get a code").field(Field::checkbox(way_key(APP), "Authenticator app").initial("1"));
+        let mut ways = Group::new("Ways to get a code")
+            .text(
+                "Whoever set up a way that you turn off still needs a code. They sign in with another way of theirs, with a \
+                 code by email or with a backup code, and without any of those somebody has to reset them.",
+            )
+            .field(Field::checkbox(way_key(APP), "Authenticator app").initial("1"));
+        let mut asking = Asking::new();
         for channel in engine::registry().await?.channels() {
             let field = Field::checkbox(way_key(channel.id()), channel.label()).initial("1");
-            let works = channel.ready().await.unwrap_or_else(|error| {
-                tracing::error!(channel = channel.id(), %error, "Two-step sign-in: a channel couldn't say whether it can send");
-                false
-            });
-            ways = ways.field(if works {
-                field
-            } else {
-                field.help("This site can't send anything this way yet, so it is offered to nobody.")
+            ways = ways.field(match asking.is_ready(&*channel).await {
+                Ready::Yes => field,
+                Ready::No => field.help("This site can't send anything this way yet, so it is offered to nobody."),
+                Ready::CantTell => field.help(
+                    "It couldn't say whether it can send right now, so it is offered to nobody. The reason is in the log.",
+                ),
             });
         }
 
@@ -67,7 +79,7 @@ impl SettingsScreen for Settings {
             (
                 days.to_string(),
                 match days {
-                    0 => "Never: ask for a code at every sign-in".to_owned(),
+                    0 => "No: ask for a code at every sign-in".to_owned(),
                     days => format!("For {days} days"),
                 },
             )
@@ -86,7 +98,12 @@ impl SettingsScreen for Settings {
                     Field::select(REMEMBER, "Remember a browser", days)
                         .required()
                         .initial("0")
-                        .help("Whether somebody can tick \"Don't ask again on this device\" when they type a code."),
+                        .help(
+                            "Whether somebody can tick \"Don't ask again on this device\" when they type a code. A browser \
+                             that somebody signed in with \"Remember Me\" stays signed in, whatever is chosen here, until they \
+                             sign out or ask for a code everywhere on their Profile. A shorter time than before asks every \
+                             browser again.",
+                        ),
                 )
                 .field(
                     Field::text(SETUP_LIMIT, "Codes an hour for setting a way up")
@@ -110,26 +127,87 @@ impl SettingsScreen for Settings {
         }))
     }
 
-    async fn save(&self, values: Values, by: &Person) -> laravel::Result<Result<(), Invalid>> {
-        let rules = match Rules::of(&values) {
+    /// A rule that asks its own maker for a code they can't get would leave nobody to take it back.
+    /// Where mail doesn't arrive after all, that is everyone the rule names.
+    async fn check(&self, values: &Values, by: &Person) -> laravel::Result<Result<(), Invalid>> {
+        let rules = match judged(values) {
             Ok(rules) => rules,
             Err(invalid) => return Ok(Err(invalid)),
         };
-        if let Some(invalid) = rules.problem() {
-            return Ok(Err(invalid));
+        if !names_a_role_of(&rules, by).await? {
+            return Ok(Ok(()));
         }
-        // A rule that asks its own maker for a code they can't get would leave nobody to take it
-        // back. Where mail doesn't arrive after all, that is everyone the rule names.
-        let held = by.roles().await?;
-        if held.iter().any(|role| rules.roles.contains(role)) {
-            let mut state = store::state(engine::key(by)?, None).await?;
-            state.rules = rules.clone();
-            if engine::own(by, &state).await?.is_empty() {
-                return Ok(Err(Invalid::field(ROLES, NEEDS_A_WAY)));
-            }
+        let state = store::state_under(engine::key(by)?, &rules).await?;
+        let own = engine::own(by, &state, &mut Asking::new()).await?;
+
+        Ok(if own.works.is_empty() {
+            Err(Invalid::field(ROLES, NEEDS_A_WAY))
+        } else {
+            Ok(())
+        })
+    }
+
+    async fn save(&self, values: Values, by: &Person) -> laravel::Result<Result<(), Invalid>> {
+        let rules = match judged(&values) {
+            Ok(rules) => rules,
+            Err(invalid) => return Ok(Err(invalid)),
+        };
+        // Whether the ways work was asked in `check`. That they are still there is asked behind the lock.
+        let state = store::state_under(engine::key(by)?, &rules).await?;
+        let allowed = state.methods.iter().any(|method| rules.allows(&method.id));
+        if !allowed && names_a_role_of(&rules, by).await? {
+            return Ok(Err(Invalid::field(ROLES, NEEDS_A_WAY)));
         }
-        store::save(&serde_json::to_string(&values)?, &rules).await?;
+        if !allowed && !state.methods.is_empty() {
+            return Ok(Err(Invalid::form(TURNS_YOURS_OFF)));
+        }
+        let (before, now) = store::save(values).await?;
+        let by = by.id().to_owned();
+        db::after_commit(async move || {
+            say(&by, before.as_ref(), &now);
+
+            Ok(())
+        })
+        .await?;
 
         Ok(Ok(()))
     }
+}
+
+fn judged(values: &Values) -> Result<Rules, Invalid> {
+    let rules = Rules::of(values)?;
+
+    rules.problem().map_or(Ok(rules), Err)
+}
+
+async fn names_a_role_of(rules: &Rules, person: &Person) -> laravel::Result<bool> {
+    Ok(!rules.roles.is_empty() && person.roles().await?.iter().any(|role| rules.roles.contains(role)))
+}
+
+/// Says in the log which ways are off now, and which roles must use a code: this decides how
+/// everybody signs in.
+fn say(by: &str, before: Option<&Rules>, now: &Rules) {
+    let words = |of: Option<&Rules>| {
+        of.map_or_else(
+            || ("unreadable".to_owned(), "unreadable".to_owned()),
+            |rules| {
+                (
+                    rules.ways_off().collect::<Vec<_>>().join(","),
+                    rules.roles.iter().map(String::as_str).collect::<Vec<_>>().join(","),
+                )
+            },
+        )
+    };
+    let ((off_before, roles_before), (off, roles)) = (words(before), words(Some(now)));
+    if (&off_before, &roles_before) == (&off, &roles) {
+        return;
+    }
+    tracing::warn!(
+        actor = by,
+        ways_off = off,
+        ways_off_before = off_before,
+        roles,
+        roles_before,
+        "Two-step sign-in: who must use a code, or how one can be had, was changed"
+    );
 }

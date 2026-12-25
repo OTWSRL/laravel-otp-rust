@@ -21,7 +21,7 @@ async fn another_package_s_channel_is_set_up_and_signed_in_with() -> laravel::Re
         assert_eq!(card.row("Pager").unwrap(), "Codes go to an address you name.");
 
         let card = browser.press("start", json!({ "way": "pager" })).await.card();
-        assert!(world.arrived().is_empty(), "nothing is sent before there is an address");
+        assert!(world.sent().is_empty(), "nothing is sent before there is an address");
         let send = card.button("send", "pager").unwrap();
         let wrong = browser.press("send", also(&send, &[("number", "12")])).await.refused();
         assert!(
@@ -43,7 +43,7 @@ async fn another_package_s_channel_is_set_up_and_signed_in_with() -> laravel::Re
             !card.0.to_string().contains("5550123"),
             "the number is in the page only as it is masked"
         );
-        let sent = world.arrived();
+        let sent = world.sent();
         assert_eq!((sent[0].to.as_str(), sent[0].subject.as_str()), ("5550123", "SetUp"));
         assert!(sent[0].text.contains("is your Acme code. It works for 10 minutes."));
         // Another code to the same one, without typing it again.
@@ -58,32 +58,27 @@ async fn another_package_s_channel_is_set_up_and_signed_in_with() -> laravel::Re
         app.travel(61.seconds());
         let card = browser.press("send", again).await.card();
         let confirm = card.button("confirm", "pager").unwrap();
-        assert!(
-            browser
-                .press("confirm", also(&confirm, &[("code", &sent[0].code())]))
-                .await
-                .status
-                == 422
-        );
+        assert_ne!(world.code(), sent[0].code());
+        // The one that came first is still good: it was sent to the same number for the same thing.
         let done = browser
-            .press("confirm", also(&confirm, &[("code", &world.code())]))
+            .press("confirm", also(&confirm, &[("code", &sent[0].code())]))
             .await;
         assert_eq!(done.card().codes().len(), 10);
         assert!(done.said().starts_with("Pager is on"));
         let kept: Option<String> = db::table("otp_methods").value("address").await?;
         assert_eq!(kept.unwrap(), "5550123");
-        world.arrived();
+        world.sent();
 
         // Before the inbox, wherever it was set up.
         sets_up_email(&mut browser, &world).await;
         app.travel(61.seconds());
-        world.arrived();
+        world.sent();
         let mut next = Browser::new(&app);
         next.sign_in(&ada).await.assert_redirect_to(CODE);
         assert_eq!(next.ways().await, ["pager", "email", "backup"]);
         let page = next.page(CODE).await.to_string();
         assert!(page.contains("the pager that ends in 3") && !page.contains("5550123"));
-        let first = world.arrived();
+        let first = world.sent();
         assert_eq!(
             (first.len(), first[0].by, first[0].subject.as_str()),
             (1, "pager", "SignIn")
@@ -120,7 +115,7 @@ async fn an_address_is_kept_as_the_code_proved_it() -> laravel::Result<()> {
             .card();
         let other = world.code();
         // A code that came to a number of one's own proves nothing about a stranger's, whichever
-        // of the two was named first.
+        // of the two was named first. And the one that was begun first is no more.
         for (card, code) in [(&mine, &other), (&theirs, &code), (&mine, &code)] {
             let values = also(&card.button("confirm", "pager").unwrap(), &[("code", code)]);
             browser.press("confirm", values).await.refused();
@@ -170,7 +165,7 @@ async fn setting_up_has_limits_of_its_own() -> laravel::Result<()> {
         let refused = his.press("send", ask).await.refused();
         assert!(refused.contains("Too many codes were sent there."), "{refused}");
         // Hers go on.
-        world.arrived();
+        world.sent();
         let mut hers = Browser::new(&app);
         hers.sign_in(&ada).await;
         hers.type_code("pager", &world.code())
@@ -203,20 +198,30 @@ async fn setting_up_has_limits_of_its_own() -> laravel::Result<()> {
                 .refused()
                 .contains("Codes can't be sent right now.")
         );
+        // The second half of it is for who had none this hour, so nobody uses up the others'.
+        settings(&json!({ "setup_limit": "22" })).await?;
+        theirs.press("send", one).await.card();
+        app.travel(61.seconds());
+        let more = json!({ "way": "pager", "number": "9990002" });
+        assert!(
+            theirs
+                .press("send", more)
+                .await
+                .refused()
+                .contains("Codes can't be sent right now.")
+        );
         // It is a channel's own: email goes on, and so do sign-ins.
         theirs.press("start", json!({ "way": "email" })).await.card();
-        settings(&json!({ "setup_limit": "12" })).await?;
-        theirs.press("send", one).await.card();
 
         Ok(())
     })
     .await
 }
 
-/// While it can't send, it is offered to nobody; when it can't even say, nobody who depends on it
-/// gets in, and who has another way does.
+/// While it can't send, or can't even say, it is offered to nobody; and nobody who set it up gets in on
+/// their password. They have another way, a code by email or a backup code.
 #[laravel::test]
-async fn a_channel_that_is_out_of_order_lets_nobody_in() -> laravel::Result<()> {
+async fn a_channel_that_is_out_of_order_lets_nobody_in_on_their_password() -> laravel::Result<()> {
     let world = World::default();
     let app = with_pager(&world).create();
     app.scope(async || {
@@ -224,7 +229,7 @@ async fn a_channel_that_is_out_of_order_lets_nobody_in() -> laravel::Result<()> 
         let ben = account("Ben", "administrator").await?;
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await;
-        sets_up_a_pager(&mut browser, &world, "5550123").await;
+        let codes = sets_up_a_pager(&mut browser, &world, "5550123").await;
         let mut his = Browser::new(&app);
         his.sign_in(&ben).await;
         sets_up_a_pager(&mut his, &world, "7770000").await;
@@ -232,22 +237,38 @@ async fn a_channel_that_is_out_of_order_lets_nobody_in() -> laravel::Result<()> 
         sets_up_email(&mut his, &world).await;
         app.travel(61.seconds());
 
-        world.state().pager_ready = None;
+        world.sent();
+        for ready in [None, Some(false)] {
+            world.state().pager_ready = ready;
+            let mut other = Browser::new(&app);
+            other.sign_in(&ben).await.assert_redirect_to(CODE).assert_guest();
+            assert_eq!(other.ways().await, ["email", "backup"]);
+            assert_eq!(world.sent()[0].to, "ben@example.test");
+            // Hers is the only one she set up. Her codes go to her inbox meanwhile.
+            let mut next = Browser::new(&app);
+            let answer = next.sign_in(&ada).await;
+            answer.assert_redirect_to(CODE).assert_guest();
+            assert!(!said(answer).contains("out of order"), "why is in the log");
+            assert_eq!(next.ways().await, ["email", "backup"]);
+            let page = next.page(CODE).await;
+            assert_eq!(page["props"]["options"]["note"], "Not available right now: Pager.");
+            next.type_code("email", &world.code())
+                .await
+                .assert_authenticated_as(&ada);
+            let card = next.section("/admin/profile").await;
+            assert!(card.text().contains("so codes are emailed to you"), "{card:?}");
+            // The pages stand, with the button that removes it.
+            let card = his.section("/admin/profile").await;
+            assert!(card.row("Pager").unwrap().contains("not in use") && card.has("remove", "pager"));
+            his.get(SETTINGS).await.assert_ok();
+            app.travel(61.seconds());
+        }
+        // The same where its box is no longer ticked, and where email is no way either.
+        settings(&json!({ "way_pager": "", "way_email": "" })).await?;
         let mut next = Browser::new(&app);
-        let answer = next.sign_in(&ada).await;
-        answer.assert_guest();
-        assert!(!said(answer).contains("out of order"), "why is in the log");
-        let mut other = Browser::new(&app);
-        other.sign_in(&ben).await.assert_redirect_to(CODE);
-        assert_eq!(other.ways().await, ["email", "backup"]);
-        // The pages stand, with the button that removes it.
-        let card = his.section("/admin/profile").await;
-        assert!(card.row("Pager").unwrap().contains("not in use") && card.has("remove", "pager"));
-        his.get(SETTINGS).await.assert_ok();
-
-        // It says it can't send: that is known, and her password is enough, as it was before.
-        world.state().pager_ready = Some(false);
-        Browser::new(&app).sign_in(&ada).await.assert_authenticated_as(&ada);
+        next.sign_in(&ada).await.assert_redirect_to(CODE).assert_guest();
+        assert_eq!(next.ways().await, ["backup"]);
+        next.type_code("backup", &codes[0]).await.assert_authenticated_as(&ada);
 
         Ok(())
     })
@@ -268,7 +289,7 @@ async fn a_channel_that_hangs_is_given_up_on() -> laravel::Result<()> {
         app.travel(61.seconds());
         sets_up_email(&mut browser, &world).await;
         app.travel(61.seconds());
-        world.arrived();
+        world.sent();
         world.state().pager = Mood::Hangs;
         let began = std::time::Instant::now();
         let mut next = Browser::new(&app);

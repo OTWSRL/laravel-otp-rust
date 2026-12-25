@@ -52,13 +52,14 @@ pub trait Channel: Send + Sync + 'static {
     fn label(&self) -> &str;
 
     /// The field in which a person types where their codes go. `None` sends them to the address of
-    /// their account, whatever that is when a code is sent.
+    /// their account: the one a code proved to be theirs last, and until one did the one the account
+    /// has when the code is sent.
     fn asks_for(&self) -> Option<Field> {
         None
     }
 
-    /// What was typed as the channel keeps it, always the same for one address: the limits are
-    /// counted by it. Or why it is none, in words for the person.
+    /// What was typed as the channel keeps it, and as it is given to [`send`](Self::send). Or why it is
+    /// none, in words for the person.
     ///
     /// # Errors
     ///
@@ -72,6 +73,12 @@ pub trait Channel: Send + Sync + 'static {
         Ok(typed.to_owned())
     }
 
+    /// An address as the limits count it: always the same for one inbox or one phone, however it is
+    /// written. Without this it is the address as it is kept.
+    fn counted_as(&self, address: &str) -> String {
+        address.to_owned()
+    }
+
     /// An address as a page shows it: enough for its owner to know it by, and no more. It is shown
     /// to whoever typed the right password, and that may be somebody else.
     fn masked(&self, address: &str) -> String {
@@ -79,8 +86,11 @@ pub trait Channel: Send + Sync + 'static {
     }
 
     /// Whether it can send now: its keys are there, its service is chosen. It is asked at the
-    /// sign-in of everyone who set the channel up, so it has to be quick. While it says no the
-    /// channel is offered to nobody; an error lets nobody in who depends on it.
+    /// sign-in of everyone who set the channel up, so it has to be quick: no answer within two seconds
+    /// is none. While it says no the channel is offered to nobody, and whoever set it up needs another
+    /// way, a backup code or a manager. An error is no "no": say no only when it is certain, since a
+    /// role that must use a code lets somebody who never set anything up in on their password while
+    /// the email channel says no.
     fn ready(&self) -> impl Future<Output = laravel::Result<bool>> + Send {
         async { Ok(true) }
     }
@@ -186,6 +196,7 @@ pub(crate) trait AnyChannel: Send + Sync {
     fn label(&self) -> &str;
     fn asks_for(&self) -> Option<Field>;
     fn address(&self, typed: &str) -> Result<String, String>;
+    fn counted_as(&self, address: &str) -> String;
     fn masked(&self, address: &str) -> String;
     fn ready(&self) -> Pending<'_, bool>;
     fn send<'a>(&'a self, to: &'a str, message: &'a Message) -> Pending<'a, ()>;
@@ -206,6 +217,10 @@ impl<C: Channel> AnyChannel for C {
 
     fn address(&self, typed: &str) -> Result<String, String> {
         Channel::address(self, typed)
+    }
+
+    fn counted_as(&self, address: &str) -> String {
+        Channel::counted_as(self, address)
     }
 
     fn masked(&self, address: &str) -> String {

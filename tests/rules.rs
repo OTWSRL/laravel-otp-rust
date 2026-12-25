@@ -10,15 +10,22 @@ use laravel::time::ToSpan;
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
 
-/// Saves the settings screen, as it stands but for `changes`.
+/// Saves the settings screen, as it stands but for `changes`, with the password typed for it.
 async fn save<'b>(browser: &'b mut Browser<'_>, changes: &[(&str, &str)]) -> &'b TestResponse {
+    save_with(browser, changes, PASSWORD).await
+}
+
+async fn save_with<'b>(browser: &'b mut Browser<'_>, changes: &[(&str, &str)], password: &str) -> &'b TestResponse {
     let page = browser.page(SETTINGS).await;
     let options = &page["props"]["options"];
     let mut values = options["values"].clone();
     for (key, value) in changes {
         values[*key] = json!(value);
     }
-    let mut form = vec![("seen".to_owned(), options["seen"].as_str().unwrap().to_owned())];
+    let mut form = vec![
+        ("seen".to_owned(), options["seen"].as_str().unwrap().to_owned()),
+        ("password".to_owned(), serde_json::to_string(password).unwrap()),
+    ];
     form.extend(
         values
             .as_object()
@@ -137,7 +144,7 @@ async fn a_role_that_must_use_a_code_gets_it_by_email_until_a_way_is_set_up() ->
         save(&mut browser, &[("roles", &role("editor").await?)])
             .await
             .assert_redirect_to(SETTINGS);
-        world.arrived();
+        world.sent();
 
         // Everyone else signs in as before.
         Browser::new(&app).sign_in(&art).await.assert_authenticated_as(&art);
@@ -145,7 +152,7 @@ async fn a_role_that_must_use_a_code_gets_it_by_email_until_a_way_is_set_up() ->
         let mut next = Browser::new(&app);
         next.sign_in(&eve).await.assert_redirect_to(CODE).assert_guest();
         assert_eq!(next.ways().await, ["email"], "and no backup codes: she has none");
-        let sent = world.arrived();
+        let sent = world.sent();
         assert_eq!(sent[0].to, "eve@example.test");
         next.type_code("email", &sent[0].code())
             .await
@@ -177,7 +184,7 @@ async fn a_role_that_must_use_a_code_gets_it_by_email_until_a_way_is_set_up() ->
             .await
             .card();
         app.travel(61.seconds());
-        world.arrived();
+        world.sent();
         let mut after = Browser::new(&app);
         after.sign_in(&eve).await.assert_redirect_to(CODE);
         assert_eq!(after.ways().await, ["email"]);
@@ -410,7 +417,7 @@ async fn a_browser_is_remembered_for_no_longer_than_the_settings_say_by_then() -
             db::table("otp_browsers").delete().await?;
             settings(&json!({ "remember_days": "30" })).await?;
             app.travel(61.seconds());
-            world.arrived();
+            world.sent();
             let mut next = Browser::new(&app);
             next.sign_in(&ada).await;
             let code = world.code();
@@ -429,6 +436,200 @@ async fn a_browser_is_remembered_for_no_longer_than_the_settings_say_by_then() -
                 .await?;
             assert_eq!(longer, 0, "{days}");
         }
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever saves this screen takes everybody's codes away with one press, so it asks for what a person is
+/// asked who removes one way of their own. And the log says who did it.
+#[laravel::test]
+async fn turning_ways_off_takes_the_password_each_time() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        // The password was typed a moment ago.
+        browser.sign_in(&ada).await;
+        for wrong in ["", "not it"] {
+            let refused = said(save_with(&mut browser, &[("way_app", "")], wrong).await);
+            assert!(refused.contains("password"), "{refused}");
+            assert_eq!(stored().await?, json!({}), "{wrong}");
+        }
+        save(&mut browser, &[("way_app", "")])
+            .await
+            .assert_redirect_to(SETTINGS);
+        assert_eq!(stored().await?["way_app"], "");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever saves the screen isn't the first who can't get in after it, whatever roles are named.
+#[laravel::test]
+async fn nobody_turns_off_every_way_they_have_themselves() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        sets_up_an_app(&mut browser).await;
+        let refused = said(save(&mut browser, &[("way_app", "")]).await);
+        assert!(
+            refused.contains("turns off every way you set up for yourself"),
+            "{refused}"
+        );
+        assert_eq!(stored().await?, json!({}));
+        // With another one she may.
+        sets_up_email(&mut browser, &world).await;
+        save(&mut browser, &[("way_app", "")])
+            .await
+            .assert_redirect_to(SETTINGS);
+        assert_eq!(stored().await?["way_app"], "");
+
+        Ok(())
+    })
+    .await
+}
+
+/// The last way of somebody whose role must use a code: it goes only where they would get one all the
+/// same. Else the one who made the rule could be the first whom it keeps out, and the last who could take
+/// it back.
+#[laravel::test]
+async fn the_last_way_of_somebody_whose_role_needs_a_code_stays_until_a_code_came_by_email() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        sets_up_an_app(&mut browser).await;
+        save(&mut browser, &[("roles", &role("administrator").await?)])
+            .await
+            .assert_redirect_to(SETTINGS);
+        // Mail says it is ready, and nobody ever saw one arrive.
+        let remove = json!({ "way": "app" });
+        let refused = browser.press_with_password("remove", remove.clone()).await.refused();
+        assert!(refused.contains("this is your last way to get one"), "{refused}");
+        assert_eq!(rows("otp_methods").await?, 1);
+
+        // One that arrived shows that she'd get the next.
+        sets_up_email(&mut browser, &world).await;
+        browser
+            .press_with_password("remove", json!({ "way": "email" }))
+            .await
+            .card();
+        browser.press_with_password("remove", remove).await.card();
+        assert_eq!(rows("otp_methods").await?, 0);
+        app.travel(61.seconds());
+        world.sent();
+        let mut next = Browser::new(&app);
+        next.sign_in(&ada).await.assert_redirect_to(CODE);
+        next.type_code("email", &world.code())
+            .await
+            .assert_authenticated_as(&ada);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A box that isn't on the screen, since its package isn't there now, says nothing: the way stays off for
+/// when it comes back.
+#[laravel::test]
+async fn a_way_that_was_turned_off_stays_off_while_its_package_is_away() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        settings(&json!({ "way_pager": "", "way_app": "" })).await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        save(&mut browser, &[("way_app", "1")])
+            .await
+            .assert_redirect_to(SETTINGS);
+        let kept = stored().await?;
+        assert_eq!((&kept["way_pager"], &kept["way_app"]), (&json!(""), &json!("1")));
+
+        Ok(())
+    })
+    .await
+}
+
+/// What can't be read any more is mended on the screen by whoever `OTP_DISABLED` let in, their own role
+/// named among them.
+#[laravel::test]
+async fn settings_that_can_t_be_read_are_mended_with_one_s_own_role_named() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("OTP_DISABLED", "true").create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let administrators = role("administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        sets_up_an_app(&mut browser).await;
+        settings(&json!({ "remember_days": "a week" })).await?;
+        save(&mut browser, &[("roles", &administrators), ("remember_days", "30")])
+            .await
+            .assert_redirect_to(SETTINGS);
+        assert!(said(browser.last()).is_empty(), "{}", said(browser.last()));
+        assert_eq!(stored().await?["roles"], json!(administrators));
+
+        Ok(())
+    })
+    .await
+}
+
+/// A channel that never says whether it can send costs the pages that ask it two seconds, and takes none
+/// of them away.
+#[laravel::test]
+async fn a_channel_that_never_answers_leaves_the_pages() -> laravel::Result<()> {
+    struct Silent;
+    impl otwdesign_otp::Channel for Silent {
+        fn id(&self) -> &str {
+            "silent"
+        }
+
+        fn label(&self) -> &str {
+            "Silent"
+        }
+
+        fn address(&self, typed: &str) -> Result<String, String> {
+            Ok(typed.to_owned())
+        }
+
+        async fn ready(&self) -> laravel::Result<bool> {
+            std::future::pending().await
+        }
+
+        async fn send(&self, _: &str, _: &otwdesign_otp::Message) -> laravel::Result<()> {
+            Ok(())
+        }
+    }
+    let world = World::default();
+    let app = with_pager(&world)
+        .with_services(|app| {
+            use otwdesign_otp::RegistersOtp;
+            app.otp().channel(Silent);
+        })
+        .create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        let began = std::time::Instant::now();
+        let page = browser.page(SETTINGS).await.to_string();
+        assert!(page.contains("couldn't say whether it can send right now"), "{page}");
+        browser.section("/admin/profile").await;
+        save(&mut browser, &[("way_silent", "")])
+            .await
+            .assert_redirect_to(SETTINGS);
+        assert_eq!(stored().await?["way_silent"], "");
+        assert!(began.elapsed().as_secs() < 12, "{:?}", began.elapsed());
 
         Ok(())
     })

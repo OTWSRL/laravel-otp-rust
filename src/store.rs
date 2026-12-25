@@ -6,17 +6,20 @@
 
 use laravel::db::{self, Builder, col, values};
 use laravel::time::{Timestamp, ToSpan};
+use otwdesign_admin::{Person, Values, Visit};
 
 use crate::names::APP;
+use crate::people;
 use crate::rules::{ROW, Rules, TABLE};
 use crate::secrets::{self, BACKUP_CODES, Keys};
+use crate::tries::{self, Tries};
 
 const METHODS: &str = "otp_methods";
 const BACKUPS: &str = "otp_backup_codes";
 const CODES: &str = "otp_codes";
 const BROWSERS: &str = "otp_browsers";
 
-const NO_SETTINGS: &str = "two-step sign-in has no settings: the one row of `otp_settings` isn't there. Run `migrate`; \
+pub(crate) const NO_SETTINGS: &str = "two-step sign-in has no settings: the one row of `otp_settings` isn't there. Run `migrate`; \
                            if the table is there and empty, insert a row with the id 1 and the choices `{}`.";
 
 pub(crate) fn now() -> Timestamp {
@@ -24,6 +27,7 @@ pub(crate) fn now() -> Timestamp {
 }
 
 /// A way somebody set up.
+#[derive(Clone)]
 pub(crate) struct Method {
     /// `app`, or a channel's id.
     pub(crate) id: String,
@@ -34,6 +38,7 @@ pub(crate) struct Method {
 }
 
 /// All there is about one person, and the rules.
+#[derive(Clone)]
 pub(crate) struct State {
     pub(crate) rules: Rules,
     /// In the order they were set up.
@@ -44,6 +49,23 @@ pub(crate) struct State {
     pub(crate) browsers: i64,
     /// Whether the browser that was asked about is one of them.
     pub(crate) known: bool,
+    /// Where codes go that are sent to the account's address: the one a code proved last.
+    pub(crate) proved: Option<String>,
+    /// The set-up they began last, by its name.
+    pub(crate) begun: Option<String>,
+    /// Wrong codes in a row, in the count the browser belongs to that was asked about.
+    pub(crate) tries: Tries,
+}
+
+impl State {
+    /// Whether they set up anything a code has to be typed for: a way, or backup codes.
+    pub(crate) const fn is_set_up(&self) -> bool {
+        !self.methods.is_empty() || self.backups_left > 0
+    }
+
+    pub(crate) fn has(&self, way: &str) -> Option<&Method> {
+        self.methods.iter().find(|method| method.id == way)
+    }
 }
 
 #[derive(db::FromRow)]
@@ -56,6 +78,10 @@ struct Read {
     backups_made: i64,
     browsers: i64,
     known: i64,
+    proved: Option<String>,
+    begun: Option<String>,
+    wrong: Option<i64>,
+    last_wrong_at: Option<Timestamp>,
 }
 
 /// The settings and everything about `user`, in one statement. It is asked of the database that is
@@ -64,13 +90,30 @@ struct Read {
 /// # Errors
 ///
 /// Fails when the settings aren't there or can't be read, and with the database.
-pub(crate) async fn state(user: i64, browser: Option<&str>) -> laravel::Result<State> {
+pub(crate) async fn state(user: i64, visit: Option<&Visit>) -> laravel::Result<State> {
+    read(user, visit, None).await
+}
+
+/// The same as if the settings were `rules`: what is stored may be what can't be read.
+pub(crate) async fn state_under(user: i64, rules: &Rules) -> laravel::Result<State> {
+    read(user, None, Some(rules)).await
+}
+
+async fn read(user: i64, visit: Option<&Visit>, rules: Option<&Rules>) -> laravel::Result<State> {
+    // No browser is kept under an empty name; wrong codes in one that isn't known are.
+    let remembered_as = visit.and_then(Visit::browser).unwrap_or_default();
+    let counted_as = visit.and_then(Visit::passed_before).unwrap_or_default();
     let of = |table: &str| db::table(table).filter(col(format!("{table}.user_id")).eq(user));
     let count = |rows: Builder| rows.select([col("*").count()]);
     let remembered = || of(BROWSERS).filter(col(format!("{BROWSERS}.expires_at")).gt(now()));
 
     let rows: Vec<Read> = db::table(TABLE)
         .left_join(METHODS, col(format!("{METHODS}.user_id")).eq(user))
+        .left_join(people::TABLE, col(format!("{}.user_id", people::TABLE)).eq(user))
+        .left_join(
+            tries::TABLE,
+            col(format!("{}.user_id", tries::TABLE)).eq(user) & col(format!("{}.browser", tries::TABLE)).eq(counted_as),
+        )
         .filter(col(format!("{TABLE}.id")).eq(ROW))
         .select((
             col(format!("{TABLE}.choices")),
@@ -80,9 +123,11 @@ pub(crate) async fn state(user: i64, browser: Option<&str>) -> laravel::Result<S
             count(of(BACKUPS).filter(col(format!("{BACKUPS}.used_at")).is_null())).alias("backups_left"),
             count(of(BACKUPS)).alias("backups_made"),
             count(remembered()).alias("browsers"),
-            // No browser is kept under an empty name.
-            count(remembered().filter(col(format!("{BROWSERS}.browser_hash")).eq(browser.unwrap_or_default())))
-                .alias("known"),
+            count(remembered().filter(col(format!("{BROWSERS}.browser_hash")).eq(remembered_as))).alias("known"),
+            col(format!("{}.address", people::TABLE)).alias("proved"),
+            col(format!("{}.begun", people::TABLE)),
+            col(format!("{}.wrong", tries::TABLE)),
+            col(format!("{}.last_at", tries::TABLE)).alias("last_wrong_at"),
         ))
         .order_by(col(format!("{METHODS}.id")).asc())
         .use_write_connection()
@@ -93,11 +138,17 @@ pub(crate) async fn state(user: i64, browser: Option<&str>) -> laravel::Result<S
     };
 
     Ok(State {
-        rules: Rules::stored(&first.choices)?,
+        rules: match rules {
+            Some(rules) => rules.clone(),
+            None => Rules::stored(&first.choices)?,
+        },
         backups_left: first.backups_left,
         backups_made: first.backups_made,
         browsers: first.browsers,
         known: first.known > 0,
+        proved: first.proved.clone(),
+        begun: first.begun.clone(),
+        tries: Tries::read(user, counted_as, first.wrong, first.last_wrong_at),
         methods: rows
             .into_iter()
             .filter_map(|row| {
@@ -130,19 +181,41 @@ pub(crate) async fn hold() -> laravel::Result<Rules> {
     Rules::stored(&choices.ok_or_else(|| laravel::Error::msg(NO_SETTINGS))?)
 }
 
-/// Stores the settings. Inside the admin's transaction for a save.
+/// Stores the settings, and gives the rules there were and there are. Inside the admin's transaction
+/// for a save.
 ///
-/// A browser that was remembered for longer than one can be now is forgotten.
-pub(crate) async fn save(choices: &str, rules: &Rules) -> laravel::Result<()> {
-    settings().lock_for_update().value::<String>("choices").await?;
-    settings().update(values! { choices: choices }).await?;
-    let latest = now() + (i64::from(rules.remember_days) * 24).hours();
-    db::table(BROWSERS)
-        .filter(col("expires_at").gt(latest))
-        .delete()
+/// A box of a channel the site doesn't have now isn't on the screen, so it stays as it was: a way
+/// somebody turned off would be on again when its package comes back.
+///
+/// A browser that was remembered for longer than one can be now is forgotten, and whatever else
+/// remembers a sign-in is asked again.
+pub(crate) async fn save(mut values: Values) -> laravel::Result<(Option<Rules>, Rules)> {
+    let stored: Option<String> = settings().lock_for_update().value("choices").await?;
+    let stored = stored.ok_or_else(|| laravel::Error::msg(NO_SETTINGS))?;
+    // What can't be read is no rule, and says nothing about any way.
+    let before = Rules::stored(&stored).ok();
+    for (key, value) in serde_json::from_str::<Values>(&stored).unwrap_or_default() {
+        if crate::rules::is_way(&key) {
+            values.entry(key).or_insert(value);
+        }
+    }
+    let rules = Rules::of(&values).map_err(|_| laravel::Error::msg("settings that were judged can't be read"))?;
+    settings()
+        .update(values! { choices: serde_json::to_string(&values)? })
         .await?;
+    if before
+        .as_ref()
+        .is_none_or(|before| rules.remember_days < before.remember_days)
+    {
+        settings().update(values! { mark: secrets::mark()? }).await?;
+        let latest = now() + (i64::from(rules.remember_days) * 24).hours();
+        db::table(BROWSERS)
+            .filter(col("expires_at").gt(latest))
+            .delete()
+            .await?;
+    }
 
-    Ok(())
+    Ok((before, rules))
 }
 
 // ── Ways ────────────────────────────────────────────────────────────────────────────────────
@@ -151,86 +224,157 @@ pub(crate) async fn save(choices: &str, rules: &Rules) -> laravel::Result<()> {
 pub(crate) enum Kept {
     /// It is there now, and with it these backup codes when the person had none.
     New(Vec<String>),
+    /// They had it, and its codes go to another address of their account from now on.
+    Moved,
     /// They have that way already.
     Already,
     /// The settings turned it off meanwhile.
     Off,
+    /// They called it off, began another one or finished it already.
+    CalledOff,
+    /// They changed so much this hour that they are told of no more.
+    TooMany,
+}
+
+/// A way somebody confirmed with a code.
+pub(crate) struct Confirmed {
+    pub(crate) method: String,
+    /// An app's secret, encrypted.
+    pub(crate) secret: Option<String>,
+    /// Where a channel's codes go, when the person named it.
+    pub(crate) address: Option<String>,
+    /// The account's own address, when the code went there.
+    pub(crate) proved: Option<String>,
+    /// The step the app's code was of.
+    pub(crate) last_step: Option<i64>,
+    /// The set-up it was, by its name.
+    pub(crate) begun: String,
 }
 
 /// Keeps a way that was just confirmed with a code. Inside the transaction of a change.
-pub(crate) async fn add(
-    user: i64,
-    method: &str,
-    secret: Option<String>,
-    address: Option<String>,
-    last_step: Option<i64>,
-) -> laravel::Result<Kept> {
-    if !hold().await?.allows(method) {
+///
+/// What is read behind the settings' row is read with a lock: on MySQL and MariaDB a plain read would
+/// still see what was so when this change began, before whoever held the row in front of it.
+pub(crate) async fn add(user: i64, way: Confirmed) -> laravel::Result<Kept> {
+    if !hold().await?.allows(&way.method) {
         return Ok(Kept::Off);
     }
-    let have: Vec<String> = theirs(METHODS, user).pluck("method").await?;
-    if have.iter().any(|one| one == method) {
+    let have: Vec<String> = theirs(METHODS, user).lock_for_update().pluck("method").await?;
+    let has_it = have.contains(&way.method);
+    if has_it && way.proved.is_none() {
         return Ok(Kept::Already);
+    }
+    if !people::finishes(user, &way.begun).await? {
+        return Ok(Kept::CalledOff);
+    }
+    if !people::may_change(user).await? {
+        return Ok(Kept::TooMany);
+    }
+    if let Some(address) = &way.proved {
+        people::proved(user, address).await?;
+    }
+    if has_it {
+        return Ok(Kept::Moved);
     }
     if have.is_empty() {
         // Nothing of an earlier time counts beside a first way: a browser remembered back then
         // would never be asked for the code that was just set up.
         theirs(BROWSERS, user).delete().await?;
         theirs(BACKUPS, user).delete().await?;
+        people::ask_again(user).await?;
     }
     db::table(METHODS)
         .insert(values! {
             user_id: user,
-            method: method,
-            secret: secret,
-            address: address,
-            last_step: last_step,
+            method: way.method,
+            secret: way.secret,
+            address: way.address,
+            last_step: way.last_step,
             created_at: now(),
         })
         .await?;
-    let has_codes = theirs(BACKUPS, user).filter(col("used_at").is_null()).exists().await?;
+    let unused: Vec<i64> = theirs(BACKUPS, user)
+        .filter(col("used_at").is_null())
+        .lock_for_update()
+        .pluck("id")
+        .await?;
 
-    Ok(Kept::New(if has_codes {
-        Vec::new()
-    } else {
+    Ok(Kept::New(if unused.is_empty() {
         backup_codes(user).await?
+    } else {
+        Vec::new()
     }))
 }
 
+/// What came of taking a way away.
+pub(crate) enum Taken {
+    Gone,
+    /// They have no such way.
+    NotThere,
+    /// It is their last one, and nothing shows that they would get a code without it.
+    TheirLast,
+    TooMany,
+}
+
 /// Takes a way away, and with the last one the backup codes and the remembered browsers, which
-/// stand in for it. Inside the transaction of a change. `false` when they have no such way.
-pub(crate) async fn remove(user: i64, method: &str) -> laravel::Result<bool> {
+/// stand in for it. Inside the transaction of a change. `last` says whether they may be left without
+/// one.
+pub(crate) async fn remove(user: i64, method: &str, last: bool) -> laravel::Result<Taken> {
     hold().await?;
-    if theirs(METHODS, user).filter(col("method").eq(method)).delete().await? == 0 {
-        return Ok(false);
+    let have: Vec<String> = theirs(METHODS, user).lock_for_update().pluck("method").await?;
+    if !have.iter().any(|one| one == method) {
+        return Ok(Taken::NotThere);
     }
-    if !theirs(METHODS, user).exists().await? {
+    let is_last = have.len() == 1;
+    if is_last && !last {
+        return Ok(Taken::TheirLast);
+    }
+    if !people::may_change(user).await? {
+        return Ok(Taken::TooMany);
+    }
+    theirs(METHODS, user).filter(col("method").eq(method)).delete().await?;
+    // Whatever was begun was begun beside this way.
+    people::calls_off(user).await?;
+    if is_last {
         theirs(BACKUPS, user).delete().await?;
         theirs(BROWSERS, user).delete().await?;
+        people::ask_again(user).await?;
     }
 
-    Ok(true)
+    Ok(Taken::Gone)
 }
 
 /// What there was about somebody, before all of it was removed.
 pub(crate) struct Gone {
     /// A way, a backup code or a remembered browser: something of theirs to tell them about.
     pub(crate) set_up: bool,
-    /// Codes that were sent to them.
-    pub(crate) codes: bool,
+    /// Whatever else is kept: codes that were sent to them, wrong ones they typed.
+    pub(crate) left: bool,
 }
 
-/// Removes all there is about somebody.
+/// Removes all there is about somebody. Every browser of theirs is asked for a code again, if one is
+/// needed after it, and codes go to the address of their account as it is by then.
+pub(crate) async fn reset(user: i64) -> laravel::Result<Gone> {
+    let gone = forget(user).await?;
+    people::ask_again(user).await?;
+
+    Ok(gone)
+}
+
+/// Removes every row of somebody who is no more.
 pub(crate) async fn forget(user: i64) -> laravel::Result<Gone> {
     settings().lock_for_update().value::<String>("choices").await?;
     let mut found = 0;
     for table in [METHODS, BACKUPS, BROWSERS] {
         found += theirs(table, user).delete().await?;
     }
+    let mut left = theirs(CODES, user).delete().await?;
+    left += theirs(tries::TABLE, user).delete().await?;
+    left += theirs(people::TABLE, user).delete().await?;
 
     Ok(Gone {
         set_up: found > 0,
-        codes: theirs(CODES, user).delete().await? > 0,
+        left: left > 0,
     })
 }
 
@@ -241,12 +385,7 @@ fn theirs(table: &str, user: i64) -> Builder {
 /// Whether `code` is one the person's app shows now, and used for the first time: each step of
 /// thirty seconds is good once, and none before it any more.
 pub(crate) async fn uses_app_code(user: i64, state: &State, code: &str) -> laravel::Result<bool> {
-    let secret = state
-        .methods
-        .iter()
-        .find(|method| method.id == APP)
-        .and_then(|method| method.secret.as_deref());
-    let Some(secret) = secret else {
+    let Some(secret) = state.has(APP).and_then(|method| method.secret.as_deref()) else {
         return Ok(false);
     };
     let secret = laravel::crypt::decrypt_string(secret).map_err(|_| {
@@ -261,6 +400,7 @@ pub(crate) async fn uses_app_code(user: i64, state: &State, code: &str) -> larav
     // Of two requests with one code, one finds the row as it was.
     let used = theirs(METHODS, user)
         .filter(col("method").eq(APP) & (col("last_step").is_null() | col("last_step").lt(step)))
+        .filter(state.tries.still())
         .update(values! { last_step: step })
         .await?;
 
@@ -287,15 +427,26 @@ async fn backup_codes(user: i64) -> laravel::Result<Vec<String>> {
     Ok(codes)
 }
 
-/// The same for somebody who asks for new ones. `None` when they have no way of their own that the
-/// codes would stand in for. Inside the transaction of a change.
-pub(crate) async fn new_backup_codes(user: i64) -> laravel::Result<Option<Vec<String>>> {
+/// What came of asking for new backup codes.
+pub(crate) enum NewCodes {
+    Made(Vec<String>),
+    /// They have no way of their own that the codes would stand in for.
+    NoWay,
+    TooMany,
+}
+
+/// The same for somebody who asks for new ones. Inside the transaction of a change.
+pub(crate) async fn new_backup_codes(user: i64) -> laravel::Result<NewCodes> {
     hold().await?;
-    if !theirs(METHODS, user).exists().await? {
-        return Ok(None);
+    let have: Vec<i64> = theirs(METHODS, user).lock_for_update().pluck("id").await?;
+    if have.is_empty() {
+        return Ok(NewCodes::NoWay);
+    }
+    if !people::may_change(user).await? {
+        return Ok(NewCodes::TooMany);
     }
 
-    backup_codes(user).await.map(Some)
+    backup_codes(user).await.map(NewCodes::Made)
 }
 
 /// Uses up a backup code, and says how many are left. `None` when it is none of theirs.
@@ -332,10 +483,14 @@ pub(crate) async fn uses_backup_code(user: i64, typed: &str) -> laravel::Result<
 
 // ── Remembered browsers ─────────────────────────────────────────────────────────────────────
 
-/// Doesn't ask this browser for `days`, or for as long as the settings allow by now.
-pub(crate) async fn remember(user: i64, browser: &str, days: u16) -> laravel::Result<()> {
+/// Doesn't ask this browser for `days`, or for as long as the settings allow by now. Nothing is kept
+/// for somebody who was deleted meanwhile: nobody would ever take it away.
+pub(crate) async fn remember(person: &Person, user: i64, browser: &str, days: u16) -> laravel::Result<()> {
     db::transaction(async |_| {
         let days = days.min(hold().await?.remember_days);
+        if !person.is_there().await? {
+            return Ok(());
+        }
         let now = now();
         theirs(BROWSERS, user)
             .filter(col("expires_at").le(now) | col("browser_hash").eq(browser))
@@ -356,9 +511,10 @@ pub(crate) async fn remember(user: i64, browser: &str, days: u16) -> laravel::Re
     .await
 }
 
+/// Every browser is asked again, one that stays signed in with "Remember Me" among them.
 pub(crate) async fn forget_browsers(user: i64) -> laravel::Result<()> {
     hold().await?;
     theirs(BROWSERS, user).delete().await?;
 
-    Ok(())
+    people::ask_again(user).await
 }

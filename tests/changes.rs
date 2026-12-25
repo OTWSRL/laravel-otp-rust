@@ -1,0 +1,374 @@
+//! Changes to one's own sign-in: who may make them, how many, which set-up can be finished, what they end,
+//! and that nobody waits for the mail about them.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::*;
+use laravel::db::{self, col};
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use serde_json::json;
+
+/// Somebody has the password, and a session from before its owner set a way up. It is asked for a code
+/// before it can take anything away or add anything.
+#[laravel::test]
+async fn a_session_from_before_a_way_was_set_up_changes_nothing() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut thief = Browser::new(&app);
+        thief.sign_in(&ada).await.assert_authenticated_as(&ada);
+        let begun = thief.press("start_app", json!({})).await.card();
+        let mut hers = Browser::new(&app);
+        hers.sign_in(&ada).await;
+        let (key, _) = sets_up_an_app(&mut hers).await;
+        world.told(1).await;
+        app.travel(61.seconds());
+
+        let confirm = also(
+            &begun.button("confirm_app", "").unwrap(),
+            &[("code", &app_shows(&begun.key(), 0))],
+        );
+        for (action, values) in [
+            ("remove", json!({ "way": "app" })),
+            ("new_codes", json!({})),
+            ("forget", json!({})),
+        ] {
+            let mut old = Browser::new(&app);
+            // Each of them a session of its own: the first press ends what it was let in for.
+            before_it(&ada, async || {
+                old.sign_in(&ada).await;
+            })
+            .await?;
+            let answer = old.press_with_password(action, values).await;
+            assert_eq!(answer.status, 401, "{action}: {}", answer.answer);
+            old.get("/admin").await.assert_redirect_to(CODE);
+        }
+        let answer = thief.press("confirm_app", confirm).await;
+        assert_ne!(answer.status, 200, "{}", answer.answer);
+        assert_eq!(rows("otp_methods").await?, 1);
+        assert_eq!(rows("otp_backup_codes").await?, 10);
+        world.told(0).await;
+
+        // Hers, which proved a code when it set the way up, goes on.
+        hers.press("new_codes", json!({})).await.card();
+        let mut next = Browser::new(&app);
+        next.sign_in(&ada).await;
+        next.type_code("app", &app_shows(&key, 0))
+            .await
+            .assert_authenticated_as(&ada);
+        next.press_with_password("remove", json!({ "way": "app" })).await.card();
+        assert_eq!(rows("otp_methods").await?, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Runs `signs_in` as if `account` had set nothing up: the session is one from before.
+async fn before_it(account: &Account, signs_in: impl AsyncFnOnce()) -> laravel::Result<()> {
+    let of = async |from: i64, to: i64| {
+        for table in ["otp_methods", "otp_backup_codes"] {
+            db::table(table)
+                .filter(col("user_id").eq(from))
+                .update(db::values! { user_id: to })
+                .await?;
+        }
+
+        Ok::<_, laravel::Error>(())
+    };
+    of(account.id, 1_000).await?;
+    signs_in().await;
+
+    of(1_000, account.id).await
+}
+
+/// "Every browser is asked for a code again" is said of those as well that stay signed in with Remember
+/// Me: after "Forget them", a manager's reset, a shorter time in the settings and a first way.
+#[laravel::test]
+async fn whatever_asks_everybody_again_ends_remember_me_too() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let ben = account("Ben", "administrator").await?;
+        settings(&json!({ "remember_days": "30", "roles": role("administrator").await? })).await?;
+        let mut manager = Browser::new(&app);
+        manager.sign_in(&ben).await;
+        manager
+            .type_code("email", &world.code())
+            .await
+            .assert_authenticated_as(&ben);
+        sets_up_an_app(&mut manager).await;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        browser
+            .type_code("email", &world.code())
+            .await
+            .assert_authenticated_as(&ada);
+        let (key, _) = sets_up_an_app(&mut browser).await;
+
+        let remembers = async |key: Option<&str>| {
+            app.travel(61.seconds());
+            world.sent();
+            let mut trusted = Browser::new(&app);
+            let form = [("email", ada.email.as_str()), ("password", PASSWORD), ("remember", "1")];
+            trusted.post("/admin/login", &form).await.assert_redirect_to(CODE);
+            let (way, code) = match key {
+                Some(key) => ("app", app_shows(key, 0)),
+                None => ("email", world.code()),
+            };
+            trusted.type_code(way, &code).await.assert_authenticated_as(&ada);
+            trusted.get("/admin").await.assert_ok();
+            let passes = [
+                (
+                    "remember_web",
+                    trusted.holds("remember_web").expect("the framework's cookie"),
+                ),
+                (
+                    "admin_passed",
+                    trusted.holds("admin_passed").expect("the admin's beside it"),
+                ),
+            ];
+            comes_back(&app, &passes).await.assert_ok();
+
+            passes
+        };
+
+        let passes = remembers(Some(&key)).await;
+        browser.press("forget", json!({})).await;
+        comes_back(&app, &passes).await.assert_redirect_to(CODE);
+
+        let passes = remembers(Some(&key)).await;
+        saves_fewer_days(&mut manager, "7").await;
+        comes_back(&app, &passes).await.assert_redirect_to(CODE);
+
+        // The same number of days again asks nobody.
+        let passes = remembers(Some(&key)).await;
+        saves_fewer_days(&mut manager, "7").await;
+        comes_back(&app, &passes).await.assert_ok();
+
+        let reset = format!("/admin/users/{}/sections/two_step/reset", ada.id);
+        manager.press_at_with_password(&reset, json!({})).await.card();
+        comes_back(&app, &passes).await.assert_redirect_to(CODE);
+
+        // A first way after codes by email.
+        let passes = remembers(None).await;
+        let mut hers = Browser::new(&app);
+        app.travel(61.seconds());
+        world.sent();
+        hers.sign_in(&ada).await;
+        hers.type_code("email", &world.code())
+            .await
+            .assert_authenticated_as(&ada);
+        let (key, _) = sets_up_an_app(&mut hers).await;
+        comes_back(&app, &passes).await.assert_redirect_to(CODE);
+
+        // And the last one taken away.
+        let passes = remembers(Some(&key)).await;
+        hers.press_with_password("remove", json!({ "way": "app" })).await.card();
+        comes_back(&app, &passes).await.assert_redirect_to(CODE);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The browser opens the admin days later: its session is gone and these cookies are left.
+async fn comes_back(app: &laravel::Application, passes: &[(&'static str, String)]) -> laravel::testing::TestResponse {
+    let mut request = app.get("/admin");
+    for (name, value) in passes {
+        request = request.cookie(name, value);
+    }
+
+    request.await
+}
+
+async fn saves_fewer_days(manager: &mut Browser<'_>, days: &str) {
+    let options = manager.page(SETTINGS).await["props"]["options"].clone();
+    let mut form = vec![
+        ("seen".to_owned(), options["seen"].as_str().unwrap().to_owned()),
+        ("password".to_owned(), serde_json::to_string(PASSWORD).unwrap()),
+    ];
+    for (key, value) in options["values"].as_object().unwrap() {
+        let value = if key == "remember_days" {
+            days
+        } else {
+            value.as_str().unwrap()
+        };
+        form.push((format!("values[{key}]"), value.to_owned()));
+    }
+    manager.put(SETTINGS, &form).await.assert_redirect_to(SETTINGS);
+    let said = said(manager.last());
+    assert!(said.is_empty(), "{said}");
+}
+
+/// Of the set-ups somebody began, the last can be finished, once, and not after it was called off, or
+/// after a way was taken away or a manager's reset.
+#[laravel::test]
+async fn only_the_set_up_that_was_begun_last_is_finished() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let ben = account("Ben", "administrator").await?;
+        let mut manager = Browser::new(&app);
+        manager.sign_in(&ben).await;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        let finish = |card: &Card| {
+            also(
+                &card.button("confirm_app", "").unwrap(),
+                &[("code", &app_shows(&card.key(), 0))],
+            )
+        };
+
+        let card = browser.press("start_app", json!({})).await.card();
+        browser.press("back", json!({})).await.card();
+        assert!(
+            browser
+                .press("confirm_app", finish(&card))
+                .await
+                .refused()
+                .contains("Start again.")
+        );
+
+        // Beside a way that works, one is begun; the first is taken away meanwhile.
+        sets_up_email(&mut browser, &world).await;
+        let card = browser.press("start_app", json!({})).await.card();
+        browser
+            .press_with_password("remove", json!({ "way": "email" }))
+            .await
+            .card();
+        assert!(
+            browser
+                .press("confirm_app", finish(&card))
+                .await
+                .refused()
+                .contains("Start again.")
+        );
+
+        // A manager's reset.
+        let card = browser.press("start_app", json!({})).await.card();
+        let reset = format!("/admin/users/{}/sections/two_step/reset", ada.id);
+        manager.press_at_with_password(&reset, json!({})).await.card();
+        assert!(
+            browser
+                .press("confirm_app", finish(&card))
+                .await
+                .refused()
+                .contains("Start again.")
+        );
+
+        // Set up, taken away, and the same form sent again.
+        let card = browser.press("start_app", json!({})).await.card();
+        browser.press("confirm_app", finish(&card)).await.card();
+        browser
+            .press_with_password("remove", json!({ "way": "app" }))
+            .await
+            .card();
+        app.travel(30.seconds());
+        assert!(
+            browser
+                .press("confirm_app", finish(&card))
+                .await
+                .refused()
+                .contains("Start again.")
+        );
+        assert_eq!(rows("otp_methods").await?, 0);
+
+        // Somebody else's.
+        let card = browser.press("start_app", json!({})).await.card();
+        assert!(
+            manager
+                .press("confirm_app", finish(&card))
+                .await
+                .refused()
+                .contains("Start again.")
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// Each change is mailed to its owner, so there are ten an hour: the eleventh isn't made. A flood of them
+/// would bury the one that matters, and the inbox.
+#[laravel::test]
+async fn somebody_changes_their_sign_in_ten_times_an_hour() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let ben = account("Ben", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        sets_up_an_app(&mut browser).await;
+        for _ in 0..9 {
+            browser.press("new_codes", json!({})).await.card();
+        }
+        world.told(10).await;
+        let hashes = async || {
+            db::table("otp_backup_codes")
+                .order_by(col("id").asc())
+                .pluck::<String>("code_hash")
+                .await
+        };
+        let before = hashes().await?;
+        for (action, values) in [("new_codes", json!({})), ("remove", json!({ "way": "app" }))] {
+            let refused = browser.press_with_password(action, values).await.refused();
+            assert!(refused.contains("ten times within an hour"), "{action}: {refused}");
+        }
+        assert_eq!(hashes().await?, before);
+        assert_eq!(rows("otp_methods").await?, 1);
+        world.told(0).await;
+
+        // Hers alone: a manager can still reset her, and an hour later she goes on.
+        let mut manager = Browser::new(&app);
+        manager.sign_in(&ben).await;
+        app.travel(61.minutes());
+        let mut later = Browser::new(&app);
+        before_it(&ada, async || {
+            later.sign_in(&ada).await;
+        })
+        .await?;
+        later.get("/admin").await;
+        let reset = format!("/admin/users/{}/sections/two_step/reset", ada.id);
+        manager.press_at_with_password(&reset, json!({})).await.card();
+        assert_eq!(rows("otp_methods").await?, 0);
+        world.told(1).await;
+        sets_up_an_app(&mut later).await;
+
+        Ok(())
+    })
+    .await
+}
+
+/// A mail service that never answers holds nobody's change, and no change of anybody else's.
+#[laravel::test]
+async fn nobody_waits_for_the_mail_about_a_change() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let ben = account("Ben", "editor").await?;
+        let (mut hers, mut his) = (Browser::new(&app), Browser::new(&app));
+        hers.sign_in(&ada).await;
+        his.sign_in(&ben).await;
+        sets_up_an_app(&mut hers).await;
+        world.told(1).await;
+        world.state().mail = Mood::Hangs;
+        let began = Instant::now();
+        hers.press("new_codes", json!({})).await.card();
+        hers.press_with_password("remove", json!({ "way": "app" })).await.card();
+        sets_up_an_app(&mut his).await;
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert_eq!(rows("otp_methods").await?, 1);
+
+        Ok(())
+    })
+    .await
+}

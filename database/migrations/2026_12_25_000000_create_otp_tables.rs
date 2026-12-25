@@ -11,10 +11,46 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.charset("utf8mb4");
             table.id();
             table.text("choices");
+            // A random text, another one from when every remembered browser is to be asked again.
+            table.string("mark").length(32).nullable();
         })
         .await?;
     tx.query("INSERT INTO otp_settings (id, choices) VALUES (1, '{}')")
         .insert()
+        .await?;
+
+    // What there is about a person once a code was theirs, beside their ways.
+    tx.schema()
+        .create("otp_people", |table| {
+            table.charset("utf8mb4");
+            table.id();
+            table.big_integer("user_id").unique();
+            // Where the codes go that are sent to the account's own address: the one a code proved,
+            // whatever the account says since. Text, because its length is the application's.
+            table.text("address").nullable();
+            // A random text, another one from when this person's browsers are to be asked again.
+            table.string("mark").length(32).nullable();
+            // Which set-up they began last: only that one can be finished, and once.
+            table.string("begun").length(32).nullable();
+            // Changes of their own that were mailed to them, and since when these are counted.
+            table.integer("changes").default(0);
+            table.timestamp("changes_from").nullable();
+            // When they were last told that somebody types wrong codes after their password.
+            table.timestamp("told_at").nullable();
+        })
+        .await?;
+
+    // Wrong codes in a row. A browser the person typed a right code in has a count of its own, and
+    // all the others have one together, under the empty name.
+    tx.schema()
+        .create("otp_tries", |table| {
+            table.id();
+            table.big_integer("user_id");
+            table.string("browser").length(64);
+            table.integer("wrong");
+            table.timestamp("last_at");
+            table.unique(["user_id", "browser"]);
+        })
         .await?;
 
     // The ways a person has set up, each confirmed with a code before it is written here.
@@ -58,6 +94,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             // A keyed hash of the address, to count what went there.
             table.string("sent_to").length(64);
             table.string("code_hash").length(64);
+            // Whether it was asked for in a browser its owner typed a right code in before: those
+            // are counted apart, so that nobody else can use them up.
+            table.boolean("known").default(false);
             table.integer("tries").default(0);
             table.timestamp("used_at").nullable();
             table.timestamp("expires_at");

@@ -1,12 +1,14 @@
 //! Codes that are sent: made, counted, kept as hashes, and used once.
 
-use laravel::db::{self, col, values};
+use laravel::db::{self, Condition, col, values};
 use laravel::time::{Timestamp, ToSpan};
+use otwdesign_admin::Person;
 
 use crate::channel::{AnyChannel, Message, Purpose};
 use crate::config;
-use crate::secrets::{self, Keys};
+use crate::secrets::{self, Keys, without};
 use crate::store::{self, now};
+use crate::tries::Tries;
 
 const TABLE: &str = "otp_codes";
 
@@ -33,17 +35,24 @@ pub(crate) struct Letter<'a> {
     pub(crate) channel: &'a dyn AnyChannel,
     pub(crate) address: &'a str,
     pub(crate) purpose: Purpose,
+    /// Whether it is asked for in a browser its owner typed a right code in before. Codes of those
+    /// are apart from the others: they are counted by themselves, and are typed there.
+    pub(crate) known: bool,
 }
 
 impl Letter<'_> {
     /// What a code is hashed with: one that went to another address, or was sent for something
     /// else, is another code.
-    fn code(&self, keys: &Keys, code: &str) -> String {
-        keys.hash(&self.parts(&self.user.to_string(), code))
+    fn parts<'b>(&'b self, user: &'b str, counted_as: &'b str, code: &'b str) -> [&'b str; 6] {
+        ["code", self.purpose.name(), user, self.channel.id(), counted_as, code]
     }
 
-    fn parts<'b>(&'b self, user: &'b str, code: &'b str) -> [&'b str; 6] {
-        ["code", self.purpose.name(), user, self.channel.id(), self.address, code]
+    /// The codes of this kind that a try is taken from.
+    fn codes(&self) -> Condition {
+        col("user_id").eq(self.user)
+            & col("purpose").eq(self.purpose.name())
+            & col("channel").eq(self.channel.id())
+            & col("known").eq(self.known)
     }
 }
 
@@ -54,13 +63,16 @@ struct Earlier {
     purpose: String,
     channel: String,
     sent_to: String,
+    known: bool,
     created_at: Timestamp,
 }
 
 /// Why no code goes out, or nothing when one may.
 ///
-/// An address is sent five an hour for signing in, and five for being set up, counted apart. An
-/// address that people type can be typed by anyone: counted together, somebody setting up a
+/// Three kinds are counted apart, each with the same limits: codes for signing in that a browser asks
+/// for in which their owner typed a right code before, those any other browser asks for, and codes for
+/// setting a way up. Whoever only has somebody's password uses up the second kind and no other. And
+/// an address that people type can be typed by anyone: counted together, somebody setting up a
 /// stranger's number on their own account would use up the codes its owner signs in with.
 fn refusal(
     earlier: &[Earlier],
@@ -69,9 +81,11 @@ fn refusal(
     limit: usize,
     now: Timestamp,
 ) -> Option<&'static str> {
+    let kind = |code: &&Earlier| code.purpose == letter.purpose.name() && code.known == letter.known;
     let there: Vec<&Earlier> = earlier
         .iter()
-        .filter(|code| code.sent_to == sent_to && code.purpose == letter.purpose.name())
+        .filter(kind)
+        .filter(|code| code.sent_to == sent_to)
         .collect();
     if there.iter().any(|code| code.created_at > now - WAIT.seconds()) {
         return Some(WAIT_A_MINUTE);
@@ -79,18 +93,31 @@ fn refusal(
     if there.len() >= AN_ADDRESS {
         return Some(TOO_MANY_THERE);
     }
-    if earlier.iter().filter(|code| code.user_id == letter.user).count() >= A_PERSON {
+    let theirs = earlier
+        .iter()
+        .filter(kind)
+        .filter(|code| code.user_id == letter.user)
+        .count();
+    if theirs >= A_PERSON {
         return Some(TOO_MANY);
+    }
+    if letter.purpose != Purpose::SetUp {
+        return None;
     }
     let setups = earlier
         .iter()
-        .filter(|code| code.purpose == Purpose::SetUp.name() && code.channel == letter.channel.id());
-    if letter.purpose == Purpose::SetUp && setups.count() >= limit {
+        .filter(kind)
+        .filter(|code| code.channel == letter.channel.id())
+        .count();
+    // The second half of them is for whoever had none this hour: a few people who ask for all they may
+    // leave the others theirs.
+    if setups >= limit || (setups >= limit / 2 && theirs > 0) {
         tracing::warn!(
             channel = letter.channel.id(),
             limit,
-            "Two-step sign-in: as many codes were sent this hour to people setting this way up as the settings allow, \
-             so no more are until the hour is over"
+            sent = setups,
+            "Two-step sign-in: many codes were sent this hour to people setting this way up, so somebody was sent none. \
+             From half of what the settings allow on, only people who had none this hour are sent one"
         );
         return Some(NOT_NOW);
     }
@@ -98,13 +125,15 @@ fn refusal(
     None
 }
 
-/// Makes a code and sends it, within the limits. The older ones for the same thing stop working.
-/// `Err` is a refusal, in words for the person.
-pub(crate) async fn send(letter: Letter<'_>) -> laravel::Result<Result<(), &'static str>> {
+/// Makes a code and sends it, within the limits. The ones sent before go on working for as long as
+/// they do: were they to stop, whoever has the password could stop the code its owner is typing by
+/// asking for another. `Err` is a refusal, in words for the person.
+pub(crate) async fn send(person: &Person, letter: Letter<'_>) -> laravel::Result<Result<(), &'static str>> {
     let keys = Keys::of_the_application()?;
     let code = secrets::six_digits()?;
-    let sent_to = keys.hash(&["address", letter.channel.id(), letter.address]);
-    let hash = letter.code(&keys, &code);
+    let counted_as = letter.channel.counted_as(letter.address);
+    let sent_to = keys.hash(&["address", letter.channel.id(), &counted_as]);
+    let hash = keys.hash(&letter.parts(&letter.user.to_string(), &counted_as, &code));
 
     // One after another behind the settings' row, so that two at the same moment count each other.
     // Nothing is sent in here: a service that takes its time would hold everybody's.
@@ -118,11 +147,15 @@ pub(crate) async fn send(letter: Letter<'_>) -> laravel::Result<Result<(), &'sta
         }
         let earlier: Vec<Earlier> = db::table(TABLE)
             .filter(hour & relevant)
-            .select(("user_id", "purpose", "channel", "sent_to", "created_at"))
+            .select(("user_id", "purpose", "channel", "sent_to", "known", "created_at"))
             .get()
             .await?;
         if let Some(refusal) = refusal(&earlier, &letter, &sent_to, rules.setup_limit, now) {
             return Ok(Err(refusal));
+        }
+        // Deleted meanwhile: nobody would ever take the row away.
+        if !person.is_there().await? {
+            return Ok(Err(NOT_NOW));
         }
         let id = db::table(TABLE)
             .insert_get_id(
@@ -132,6 +165,7 @@ pub(crate) async fn send(letter: Letter<'_>) -> laravel::Result<Result<(), &'sta
                     channel: letter.channel.id(),
                     sent_to: &sent_to,
                     code_hash: &hash,
+                    known: letter.known,
                     expires_at: now + rules.minutes.minutes(),
                     created_at: now,
                 },
@@ -183,52 +217,93 @@ async fn clean_up(now: Timestamp) {
     }
 }
 
-/// `text` without `secrets`, for the log.
-fn without(text: &str, secrets: &[&str]) -> String {
-    secrets
-        .iter()
-        .filter(|secret| !secret.is_empty())
-        .fold(text.to_owned(), |text, secret| text.replace(secret, "…"))
-}
-
 #[derive(db::FromRow)]
-struct Newest {
+struct Good {
     id: i64,
     code_hash: String,
-    tries: i64,
-    used_at: Option<Timestamp>,
-    expires_at: Timestamp,
 }
 
-/// Whether `code` is the newest one that was sent for this, and uses it up when it is. A try is
-/// counted before the code is looked at, so that a hundred at the same moment are still five.
-pub(crate) async fn redeem(letter: &Letter<'_>, code: &str) -> laravel::Result<bool> {
-    let newest: Option<Newest> = db::table(TABLE)
-        .filter(
-            col("user_id").eq(letter.user)
-                & col("purpose").eq(letter.purpose.name())
-                & col("channel").eq(letter.channel.id()),
-        )
-        .order_by(col("id").desc())
-        .limit(1)
-        .select(("id", "code_hash", "tries", "used_at", "expires_at"))
-        .use_write_connection()
-        .first()
-        .await?;
+/// Whether `code` is one that was sent for this and still works, and uses it up when it is. Each
+/// takes five wrong ones, and none of them is looked at while `tries` says to wait.
+pub(crate) async fn redeem(letter: &Letter<'_>, code: &str, tries: Option<&Tries>) -> laravel::Result<bool> {
     let now = now();
-    let Some(newest) = newest.filter(|code| code.used_at.is_none() && code.tries < TRIES && code.expires_at > now)
-    else {
+    let good = || {
+        db::table(TABLE)
+            .filter(letter.codes() & col("used_at").is_null() & col("expires_at").gt(now) & col("tries").lt(TRIES))
+    };
+    // There are as many as are sent in the minutes one works: a handful.
+    let sent: Vec<Good> = good().select(("id", "code_hash")).use_write_connection().get().await?;
+    if sent.is_empty() {
+        return Ok(false);
+    }
+    let (keys, user) = (Keys::of_the_application()?, letter.user.to_string());
+    let counted_as = letter.channel.counted_as(letter.address);
+    let parts = letter.parts(&user, &counted_as, code);
+    // Every one is compared, whichever it is.
+    let found = sent.iter().fold(None, |found, sent| {
+        if keys.made(&sent.code_hash, &parts) {
+            Some(sent.id)
+        } else {
+            found
+        }
+    });
+    let Some(id) = found else {
+        good().increment("tries", 1).await?;
         return Ok(false);
     };
-    let still = || db::table(TABLE).filter(col("id").eq(newest.id) & col("used_at").is_null());
-    if still().filter(col("tries").lt(TRIES)).increment("tries", 1).await? != 1 {
-        return Ok(false);
-    }
-    let user = letter.user.to_string();
-    if !Keys::of_the_application()?.made(&newest.code_hash, &letter.parts(&user, code)) {
-        return Ok(false);
+
+    // Of two requests with one code, one finds it unused. And of a hundred codes typed at the same moment,
+    // the right one counts only when fewer than five wrong ones were written down before it.
+    let mut unused = good().filter(col("id").eq(id));
+    if let Some(tries) = tries {
+        unused = unused.filter(tries.still());
     }
 
-    // Of two requests with one code, one finds it unused.
-    Ok(still().update(values! { used_at: now }).await? == 1)
+    Ok(unused.update(values! { used_at: now }).await? == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::email::Email;
+
+    fn setup(user: i64, sent_to: &str, minutes_ago: i64, now: Timestamp) -> Earlier {
+        Earlier {
+            user_id: user,
+            purpose: Purpose::SetUp.name().to_owned(),
+            channel: "email".to_owned(),
+            sent_to: sent_to.to_owned(),
+            known: false,
+            created_at: now - minutes_ago.minutes(),
+        }
+    }
+
+    #[test]
+    fn the_second_half_of_the_set_ups_is_for_who_had_none() {
+        let now = now_for_a_test();
+        let letter = |user: i64| Letter {
+            user,
+            channel: &Email,
+            address: "ada@example.com",
+            purpose: Purpose::SetUp,
+            known: false,
+        };
+        let sent = |many: usize| -> Vec<Earlier> {
+            (0..many)
+                .map(|nth| setup(1 + nth as i64 % 5, &nth.to_string(), 10, now))
+                .collect()
+        };
+
+        assert_eq!(refusal(&sent(9), &letter(1), "new", 20, now), None);
+        assert_eq!(refusal(&sent(10), &letter(1), "new", 20, now), Some(NOT_NOW));
+        assert_eq!(refusal(&sent(10), &letter(9), "new", 20, now), None);
+        assert_eq!(refusal(&sent(19), &letter(9), "new", 20, now), None);
+        assert_eq!(refusal(&sent(20), &letter(9), "new", 20, now), Some(NOT_NOW));
+        // Of one, the only one is for who had none.
+        assert_eq!(refusal(&[], &letter(1), "new", 1, now), None);
+    }
+
+    fn now_for_a_test() -> Timestamp {
+        Timestamp::from_second(1_800_000_000).unwrap()
+    }
 }

@@ -1,0 +1,213 @@
+//! What there is about a person beside their ways: the address a code proved, the marks that end what
+//! browsers remember, the set-up they began, and how often they changed something.
+//!
+//! **Codes go where a code proved to be theirs.** The address of an account is the application's, and
+//! many let a signed-in person change it on a page that asks for no code. If codes went wherever
+//! the account says, whoever has the password would have them sent to themselves. So a code goes
+//! to the address the last right one went to, until the person proves another on their Profile
+//! or somebody who manages users sets one.
+
+use laravel::db::{self, IntoUpdates, Values, col, values};
+use laravel::event::Event;
+use laravel::model::Updated;
+use laravel::time::{Timestamp, ToSpan};
+use otwdesign_admin::{AdminUser, EmailChangedByManager, Person};
+
+use crate::channel::Channel;
+use crate::email::{self, Change, Email};
+use crate::store::{self, now};
+use crate::{engine, secrets};
+
+pub(crate) const TABLE: &str = "otp_people";
+
+/// How many changes of their own that they are told of by mail somebody makes in an hour.
+const CHANGES: i64 = 10;
+/// How often somebody is told that wrong codes are typed after their password, in hours.
+const TOLD_EVERY: i64 = 24;
+
+fn row(user: i64) -> db::Builder {
+    db::table(TABLE).filter(col("user_id").eq(user))
+}
+
+/// Writes `updates` to the person's row, which `new` is when there is none yet.
+async fn write(new: Values, updates: impl IntoUpdates + Send) -> laravel::Result<()> {
+    db::table(TABLE).upsert(new, ["user_id"], updates).await?;
+
+    Ok(())
+}
+
+/// Notes that a code that went to `address` came back.
+pub(crate) async fn proved(user: i64, address: &str) -> laravel::Result<()> {
+    write(values! { user_id: user, address: address }, ["address"]).await
+}
+
+/// From now on every browser of theirs is asked for a code, whatever it remembers.
+pub(crate) async fn ask_again(user: i64) -> laravel::Result<()> {
+    write(values! { user_id: user, mark: secrets::mark()? }, ["mark"]).await
+}
+
+/// Notes a set-up that begins, and names it. One that was begun before can't be finished any more.
+pub(crate) async fn begins(user: i64) -> laravel::Result<String> {
+    let name = secrets::mark()?;
+    write(values! { user_id: user, begun: &name }, ["begun"]).await?;
+
+    Ok(name)
+}
+
+/// The set-up they began is called off.
+pub(crate) async fn calls_off(user: i64) -> laravel::Result<()> {
+    row(user).update(values! { begun: None::<String> }).await?;
+
+    Ok(())
+}
+
+/// Finishes the set-up named `name`: `false` when it isn't the one they began last, or was finished
+/// or called off. Of two that arrive together, one finishes it.
+pub(crate) async fn finishes(user: i64, name: &str) -> laravel::Result<bool> {
+    let begun = row(user).filter(col("begun").eq(name));
+
+    Ok(begun.update(values! { begun: None::<String> }).await? == 1)
+}
+
+/// Counts a change of their own that they are told of by mail, or says that there were too many this
+/// hour. The change is refused then: were only the mail left out, a flood of changes would hide the
+/// one that matters. Behind the settings' row.
+pub(crate) async fn may_change(user: i64) -> laravel::Result<bool> {
+    let (now, hour) = (now(), 1.hour());
+    let counted: Option<(i64, Option<Timestamp>)> = row(user)
+        .select(("changes", "changes_from"))
+        .lock_for_update()
+        .first()
+        .await?;
+    let (changes, from) = match counted {
+        Some((changes, Some(from))) if from > now - hour => (changes, from),
+        _ => (0, now),
+    };
+    if changes >= CHANGES {
+        return Ok(false);
+    }
+    write(
+        values! { user_id: user, changes: changes + 1, changes_from: from },
+        ["changes", "changes_from"],
+    )
+    .await?;
+
+    Ok(true)
+}
+
+/// Whether it is time to tell them of wrong codes, asked once a day at most: of two requests that
+/// ask at once, one is told yes.
+pub(crate) async fn is_told(user: i64) -> laravel::Result<bool> {
+    let now = now();
+    db::table(TABLE).insert_or_ignore(values! { user_id: user }).await?;
+    let told = row(user)
+        .filter(col("told_at").is_null() | col("told_at").le(now - TOLD_EVERY.hours()))
+        .update(values! { told_at: now })
+        .await?;
+
+    Ok(told == 1)
+}
+
+/// Where the notices about their sign-in go: to the address a code proved, when it is another than
+/// the account's by now.
+pub(crate) async fn notices_go_to(user: i64, account: &str) -> laravel::Result<String> {
+    Ok(inbox(codes_go_to(user).await?, account))
+}
+
+/// The address a code proved last, or the one they had when the account's was changed before any did.
+pub(crate) async fn codes_go_to(user: i64) -> laravel::Result<Option<String>> {
+    let proved: Option<Option<String>> = row(user).use_write_connection().value("address").await?;
+
+    Ok(proved.flatten())
+}
+
+/// The address a code proved, unless it is none, or the account's.
+pub(crate) fn inbox(proved: Option<String>, account: &str) -> String {
+    proved
+        .filter(|proved| email::usable(proved).is_some())
+        .unwrap_or_else(|| account.to_owned())
+}
+
+/// The two texts that make up a person's mark: see [`SignInStep::mark`](otwdesign_admin::SignInStep::mark).
+pub(crate) async fn mark(user: i64) -> laravel::Result<String> {
+    let marks: Vec<(Option<String>, Option<String>)> = db::table(crate::rules::TABLE)
+        .left_join(TABLE, col(format!("{TABLE}.user_id")).eq(user))
+        .filter(col(format!("{}.id", crate::rules::TABLE)).eq(crate::rules::ROW))
+        .select((
+            col(format!("{}.mark", crate::rules::TABLE)).alias("everyone"),
+            col(format!("{TABLE}.mark")).alias("theirs"),
+        ))
+        .use_write_connection()
+        .get()
+        .await?;
+    let (everyone, theirs) = marks
+        .into_iter()
+        .next()
+        .ok_or_else(|| laravel::Error::msg(store::NO_SETTINGS))?;
+
+    Ok(format!(
+        "{}|{}",
+        everyone.unwrap_or_default(),
+        theirs.unwrap_or_default()
+    ))
+}
+
+/// Whether two addresses are one inbox.
+pub(crate) fn same(one: &str, other: &str) -> bool {
+    Email.counted_as(one.trim()) == Email.counted_as(other.trim())
+}
+
+/// The application changed somebody's address. Where that person has something a code protects and no
+/// code proved an address of theirs yet, the one they had is where their codes go on going. It runs
+/// inside whatever changed it.
+///
+/// When they had none a code can go to, that is kept too, and no code goes anywhere: who gives an
+/// account its first address on a page that asks for no code has shown a password and nothing more.
+///
+/// It hears of what is changed through the model, in a column that holds the address as text. A
+/// change made in the database itself, or through a query, tells nobody.
+pub(crate) async fn address_changed<U: AdminUser>(event: Event<Updated<U>>) -> laravel::Result<()> {
+    let now_is = event.model.admin_email();
+    // Which column it is in is the application's to know. It is one that changed, and holds it.
+    let before = event
+        .changes
+        .iter()
+        .find(|change| text(&change.new).is_some_and(|new| same(new, &now_is)))
+        .map(|change| text(&change.old).unwrap_or_default());
+    let Some(before) = before.filter(|before| !same(before, &now_is)) else {
+        return Ok(());
+    };
+    let person = Person::of(&event.model).await?;
+    let user = engine::key(&person)?;
+    let state = store::state(user, None).await?;
+    if state.proved.is_some() || (!state.is_set_up() && !engine::must_use_a_code(&person, &state).await?) {
+        return Ok(());
+    }
+
+    proved(user, before).await
+}
+
+fn text<'a>(value: &'a db::Value<'_>) -> Option<&'a str> {
+    match value {
+        db::Value::Text(text) => text.as_deref(),
+        _ => None,
+    }
+}
+
+/// Somebody who manages users gave a person another address. Their codes go there from now on: whoever
+/// does that could reset the person as well. The address they went to is told.
+pub(crate) async fn address_given<U: AdminUser>(event: Event<EmailChangedByManager<U>>) -> laravel::Result<()> {
+    let Ok(user) = event.user.auth_id().to_string().parse() else {
+        return Ok(());
+    };
+    let before: Option<Option<String>> = row(user).lock_for_update().value("address").await?;
+    let Some(before) = before.flatten() else {
+        return Ok(());
+    };
+    row(user).update(values! { address: None::<String> }).await?;
+    if same(&before, &event.email) || email::usable(&before).is_none() {
+        return Ok(());
+    }
+
+    email::tell(user, before, Change::Moved).await
+}

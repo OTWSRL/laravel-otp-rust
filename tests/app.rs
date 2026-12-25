@@ -61,12 +61,11 @@ async fn an_app_is_set_up_with_a_code_it_shows_and_asked_for_from_then_on() -> l
         // Typed as an app writes it, in two halves.
         let shown = app_shows(&key, 0);
         let typed = format!("{} {}", &shown[..3], &shown[3..]);
-        world.arrived();
         let done = browser.press("confirm_app", also(&begun, &[("code", &typed)])).await;
         assert!(done.said().starts_with("Authenticator app is on"), "{done:?}");
         let codes = done.card().codes();
         assert_eq!(codes.len(), 10);
-        assert_eq!(world.subjects(), ["[Acme] Two-step sign-in: a way was added"]);
+        assert_eq!(world.told_of().await, "[Acme] Two-step sign-in: a way was added");
 
         // What is stored gives neither the secret nor a backup code away.
         let secret: String = db::table("otp_methods").value("secret").await?.expect("a secret");
@@ -208,8 +207,11 @@ async fn an_app_is_set_up_once() -> laravel::Result<()> {
                 &[("code", &app_shows(&card.key(), 0))],
             )
         };
+        // The one that was begun last is the one there is.
+        let said = browser.press("confirm_app", finish(&first)).await.refused();
+        assert!(said.contains("Start again."), "{said}");
         assert_eq!(
-            browser.press("confirm_app", finish(&first)).await.card().codes().len(),
+            browser.press("confirm_app", finish(&second)).await.card().codes().len(),
             10
         );
         let said = browser.press("confirm_app", finish(&second)).await.refused();
@@ -222,7 +224,7 @@ async fn an_app_is_set_up_once() -> laravel::Result<()> {
                 .contains("set up already")
         );
         let kept: String = db::table("otp_methods").value("secret").await?.unwrap();
-        assert_eq!(laravel::crypt::decrypt_string(&kept)?, first.key());
+        assert_eq!(laravel::crypt::decrypt_string(&kept)?, second.key());
 
         Ok(())
     })
@@ -278,14 +280,14 @@ async fn a_way_is_removed_with_the_password_and_the_last_one_takes_all_with_it()
             .await
             .assert_authenticated_as(&ada);
         assert_eq!(rows("otp_browsers").await?, 1);
-        world.arrived();
+        world.told(2).await;
 
         let refused = browser.press("remove", json!({ "way": "app" })).await;
         assert_ne!(refused.status, 200, "{refused:?}");
         assert_eq!(rows("otp_methods").await?, 2);
         let gone = browser.press_with_password("remove", json!({ "way": "app" })).await;
         assert_eq!(gone.said(), "Authenticator app was removed from your sign-in.");
-        assert_eq!(world.subjects(), ["[Acme] Two-step sign-in: a way was removed"]);
+        assert_eq!(world.told_of().await, "[Acme] Two-step sign-in: a way was removed");
         assert_eq!((rows("otp_methods").await?, rows("otp_backup_codes").await?), (1, 10));
         assert_eq!(rows("otp_browsers").await?, 1);
 
@@ -343,7 +345,7 @@ async fn a_first_way_begins_with_nothing_left_over() -> laravel::Result<()> {
             })
             .await?;
         db::table("otp_backup_codes")
-            .insert(db::values! { user_id: ada.id, code_hash: "one" })
+            .insert(db::values! { user_id: ada.id, code_hash: "one", used_at: laravel::now() })
             .await?;
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await;

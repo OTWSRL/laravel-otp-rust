@@ -4,7 +4,6 @@ mod common;
 
 use common::*;
 use laravel::db::{self, col};
-use laravel::model::update;
 use laravel::time::ToSpan;
 use serde_json::json;
 
@@ -19,7 +18,7 @@ async fn email_is_set_up_with_a_code_sent_there_and_sends_one_at_each_sign_in() 
 
         let card = browser.press("start", json!({ "way": "email" })).await.card();
         assert!(card.text().contains("We sent a code to a•••@example.test."), "{card:?}");
-        let sent = world.arrived();
+        let sent = world.sent();
         assert_eq!((sent.len(), sent[0].to.as_str()), (1, "ada@example.test"));
         assert_eq!(sent[0].subject, "[Acme] Your code");
         assert!(sent[0].text.contains("It works for 10 minutes."), "{}", sent[0].text);
@@ -35,13 +34,15 @@ async fn email_is_set_up_with_a_code_sent_there_and_sends_one_at_each_sign_in() 
             .await;
         assert_eq!(done.card().codes().len(), 10);
         let kept: Vec<Option<String>> = db::table("otp_methods").pluck("address").await?;
-        assert_eq!(kept, [None], "it is the account's address, whatever that is later");
-        world.arrived();
+        assert_eq!(kept, [None]);
+        let proved: Vec<Option<String>> = db::table("otp_people").pluck("address").await?;
+        assert_eq!(proved, [Some("ada@example.test".to_owned())]);
+        world.sent();
 
         // The code is on its way before anything is pressed.
         let mut next = Browser::new(&app);
         next.sign_in(&ada).await.assert_redirect_to(CODE);
-        let sent = world.arrived();
+        let sent = world.sent();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].subject, "[Acme] Your sign-in code");
         assert!(sent[0].text.contains("someone else has your password"));
@@ -63,7 +64,7 @@ async fn email_is_set_up_with_a_code_sent_there_and_sends_one_at_each_sign_in() 
         // Within the minute no other code goes out, and the one that was used is no code any more.
         let mut reader = Browser::new(&app);
         reader.sign_in(&ada).await;
-        assert!(world.arrived().is_empty());
+        assert!(world.sent().is_empty());
         reader.type_code("email", &sent[0].code()).await.assert_guest();
         app.travel(61.seconds());
         let mut thief = Browser::new(&app);
@@ -71,29 +72,13 @@ async fn email_is_set_up_with_a_code_sent_there_and_sends_one_at_each_sign_in() 
         thief.sign_in(&ada).await;
         thief.type_code("email", &sent[0].code()).await.assert_guest();
 
-        // Her address changed: so do her codes.
-        world.state().mail = Mood::Well;
-        let mut moved = named(&ada).await?;
-        update!(moved {
-            email: "Ada.Lovelace@Example.test"
-        })
-        .await?;
-        app.travel(61.minutes());
-        let mut later = Browser::new(&app);
-        later.sign_in(&moved).await.assert_redirect_to(CODE);
-        assert_eq!(world.arrived()[0].to, "ada.lovelace@example.test");
-
         Ok(())
     })
     .await
 }
 
-async fn named(account: &Account) -> laravel::Result<Account> {
-    Ok(Account::find(account.id).await?.expect("the account"))
-}
-
 #[laravel::test]
-async fn only_the_newest_code_works_for_ten_minutes_and_five_tries() -> laravel::Result<()> {
+async fn a_code_works_for_ten_minutes_and_one_that_is_sent_after_it_stops_none() -> laravel::Result<()> {
     let world = World::default();
     let app = with(&world).create();
     app.scope(async || {
@@ -101,19 +86,22 @@ async fn only_the_newest_code_works_for_ten_minutes_and_five_tries() -> laravel:
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await;
         sets_up_email(&mut browser, &world).await;
-        world.arrived();
+        world.sent();
 
         let mut next = Browser::new(&app);
         next.sign_in(&ada).await;
         let first = world.code();
         assert!(said(next.send_code("email").await).contains("Wait a minute"));
-        assert!(world.arrived().is_empty());
+        assert!(world.sent().is_empty());
+        // Whoever has her password asks for another in between. The one she is typing works.
         app.travel(61.seconds());
-        next.send_code("email").await;
+        let mut thief = Browser::new(&app);
+        thief.sign_in(&ada).await;
         let second = world.code();
-        next.type_code("email", &first).await.assert_guest();
+        next.type_code("email", &first).await.assert_authenticated_as(&ada);
+        thief.type_code("email", &first).await.assert_guest();
         app.travel(530.seconds());
-        next.type_code("email", &second).await.assert_authenticated_as(&ada);
+        thief.type_code("email", &second).await.assert_authenticated_as(&ada);
 
         // How long it works is said when it is sent: the settings don't change it later.
         app.travel(1.hours());
@@ -131,7 +119,7 @@ async fn only_the_newest_code_works_for_ten_minutes_and_five_tries() -> laravel:
         short.type_code("email", &fourth).await.assert_guest();
         assert_eq!(
             db::table("otp_codes").filter(col("used_at").is_null()).count().await?,
-            2
+            1
         );
 
         Ok(())
@@ -180,7 +168,7 @@ async fn an_address_is_sent_five_codes_an_hour() -> laravel::Result<()> {
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await;
         sets_up_email(&mut browser, &world).await;
-        world.arrived();
+        world.sent();
         let mut thief = Browser::new(&app);
         for _ in 0..5 {
             app.travel(61.seconds());
@@ -190,7 +178,7 @@ async fn an_address_is_sent_five_codes_an_hour() -> laravel::Result<()> {
         }
         app.travel(61.seconds());
         assert!(said(thief.send_code("email").await).contains("Too many codes were sent there."));
-        assert!(world.arrived().is_empty());
+        assert!(world.sent().is_empty());
         // Whoever knows her password can keep her from a new code for an hour, and from nothing
         // else she has.
         let mut hers = Browser::new(&app);
@@ -224,7 +212,7 @@ async fn a_code_that_could_not_be_sent_may_be_asked_for_again_at_once() -> larav
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await;
         sets_up_email(&mut browser, &world).await;
-        world.arrived();
+        world.sent();
         world.state().mail = Mood::Fails;
         let mut next = Browser::new(&app);
         let answer = next.sign_in(&ada).await;
@@ -251,8 +239,8 @@ async fn a_code_that_could_not_be_sent_may_be_asked_for_again_at_once() -> larav
     .await
 }
 
-/// Where the mail goes into the log, a code would be there for whoever reads it: email isn't
-/// offered, and somebody who had set it up isn't asked for a code that can't arrive.
+/// Where the mail goes into the log, a code would be there for whoever reads it: email isn't offered. And
+/// who had set it up isn't let in for that: a backup code, a manager or the console lets them in.
 #[laravel::test]
 async fn without_a_mailer_that_reaches_people_email_is_no_way() -> laravel::Result<()> {
     let world = World::default();
@@ -269,8 +257,12 @@ async fn without_a_mailer_that_reaches_people_email_is_no_way() -> laravel::Resu
             .insert(db::values! { user_id: ada.id, method: "email", created_at: laravel::now() })
             .await?;
         let mut next = Browser::new(&app);
-        next.sign_in(&ada).await.assert_authenticated_as(&ada);
-        let card = next.section("/admin/profile").await;
+        next.sign_in(&ada).await.assert_redirect_to(CODE).assert_guest();
+        assert!(next.ways().await.is_empty());
+        let words = next.page(CODE).await["props"]["options"]["note"].to_string();
+        assert!(words.contains("otp:reset") && words.contains("Email"), "{words}");
+        // The session that was open shows it, and what was set up can be taken away there.
+        let card = browser.section("/admin/profile").await;
         assert!(card.row("Email").unwrap().contains("not in use on this site"));
         assert!(card.has("remove", "email"));
 

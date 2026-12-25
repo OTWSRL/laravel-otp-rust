@@ -64,7 +64,6 @@ async fn nothing_of_a_code_a_secret_or_an_address_is_in_the_log() -> laravel::Re
         secrets.push(key.clone());
         secrets.extend(codes.clone());
         secrets.push(app_shows(&key, 0));
-        world.arrived();
         let card = browser
             .press("send", json!({ "way": "pager", "number": "5550123" }))
             .await
@@ -81,7 +80,7 @@ async fn nothing_of_a_code_a_secret_or_an_address_is_in_the_log() -> laravel::Re
         app.travel(61.seconds());
 
         // Every service that refuses quotes the address and the code, as real ones do.
-        world.arrived();
+        world.told(2).await;
         world.state().mail = Mood::Fails;
         world.state().pager = Mood::Fails;
         let mut next = Browser::new(&app);

@@ -1,12 +1,33 @@
 //! Who is asked for a code, by which ways, and whether one is right.
+//!
+//! **Closed when in doubt.** A way somebody set up may be out of order, turned off in the settings, or
+//! impossible to ask about. None of that means that their password is enough: they have another way, a
+//! code by email, a backup code, or somebody who resets them. The password alone is enough for one kind
+//! of person where a code is required: somebody whose role needs one, who never set anything up, on
+//! a site that certainly sends no mail. Without that, naming a role would shut everybody out of a site
+//! whose mail isn't set up yet.
 
-use otwdesign_admin::Person;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use laravel::time::ToSpan;
+use otwdesign_admin::{Checked, Person, Sending, Visit};
 
 use crate::channel::{AnyChannel, Otp, Purpose};
+use crate::email::{self, Change};
 use crate::names::{APP, BACKUP, EMAIL};
 use crate::sent::{self, Letter};
 use crate::store::{self, State};
-use crate::{config, email};
+use crate::tries::Tries;
+use crate::{config, people};
+
+/// How long a channel has to say whether it can send, and all that are asked for one answer together,
+/// in milliseconds. The admin gives the whole answer five seconds.
+const READY_TAKES: u64 = 2_000;
+const ALL_TAKE: u64 = 3_000;
+
+pub(crate) const NOT_A_WAY: &str = "That way isn't available right now. Try another.";
 
 /// The person's key, as these tables hold it.
 ///
@@ -23,133 +44,249 @@ pub(crate) async fn registry() -> laravel::Result<laravel::container::Inject<Otp
     laravel::resolve::<Otp>().await
 }
 
+// ── Whether a channel can send ──────────────────────────────────────────────────────────────
+
+/// What a channel says when it is asked whether it can send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ready {
+    Yes,
+    /// Certainly not.
+    No,
+    /// It failed, or gave no answer in time.
+    CantTell,
+}
+
+/// The time that is left to ask channels in, for one answer of this package's, and what they said.
+pub(crate) struct Asking {
+    until: Instant,
+    said: BTreeMap<String, Ready>,
+}
+
+impl Asking {
+    pub(crate) fn new() -> Self {
+        Self {
+            until: Instant::now() + Duration::from_millis(ALL_TAKE),
+            said: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) async fn is_ready(&mut self, channel: &dyn AnyChannel) -> Ready {
+        if let Some(said) = self.said.get(channel.id()) {
+            return *said;
+        }
+        let left = self.until.saturating_duration_since(Instant::now());
+        let takes = left.min(Duration::from_millis(READY_TAKES));
+        let takes = i64::try_from(takes.as_millis()).unwrap_or(0).milliseconds();
+        let answer = laravel::task::timeout(takes, channel.ready()).await;
+
+        let said = match answer.and_then(|answer| answer) {
+            Ok(true) => Ready::Yes,
+            Ok(false) => Ready::No,
+            Err(error) => {
+                let channel = channel.id();
+                tracing::error!(channel, %error, "Two-step sign-in: a channel couldn't say whether it can send");
+                Ready::CantTell
+            }
+        };
+        self.said.insert(channel.id().to_owned(), said);
+
+        said
+    }
+}
+
+// ── The ways ────────────────────────────────────────────────────────────────────────────────
+
 /// A way somebody can pass right now.
 pub(crate) enum Way {
     App,
     Channel {
-        channel: std::sync::Arc<dyn AnyChannel>,
+        channel: Arc<dyn AnyChannel>,
         address: String,
     },
 }
 
-/// Where a code goes on `channel` for `person`, who has `named` an address for it or not.
-pub(crate) fn address(channel: &dyn AnyChannel, person: &Person, named: Option<&str>) -> Option<String> {
+/// Where a code goes on `channel` for `person`: where they `named`, or to the address of their account
+/// that a code proved last. `None` when there is none a code can go to.
+pub(crate) fn address(channel: &dyn AnyChannel, person: &Person, state: &State, named: Option<&str>) -> Option<String> {
     match channel.asks_for() {
-        None => channel.address(person.email()).ok(),
+        None => channel
+            .address(state.proved.as_deref().unwrap_or_else(|| person.email()))
+            .ok(),
         Some(_) => named.map(str::to_owned),
     }
 }
 
-/// The ways `person` set up themselves that work now: turned on in the settings, with something to
-/// send through. An app first, then the channels, a phone before an inbox.
-///
-/// # Errors
-///
-/// Fails when a channel can't say whether it can send and nothing else of theirs works: that is no
-/// "they have no way", which would let them in. Beside a way that works it is left out.
-pub(crate) async fn own(person: &Person, state: &State) -> laravel::Result<Vec<Way>> {
-    let has = |id: &str| state.methods.iter().find(|method| method.id == id);
-    let mut ways = Vec::new();
-    if state.rules.allows(APP) && has(APP).is_some() {
-        ways.push(Way::App);
+/// What a person set up themselves.
+pub(crate) struct Own {
+    /// The ways that work now: turned on in the settings, with something to send through. An app first,
+    /// then the channels, a phone before an inbox.
+    pub(crate) works: Vec<Way>,
+    /// What those are called that don't.
+    out: Vec<String>,
+}
+
+pub(crate) async fn own(person: &Person, state: &State, asking: &mut Asking) -> laravel::Result<Own> {
+    let mut own = Own {
+        works: Vec::new(),
+        out: Vec::new(),
+    };
+    if state.methods.is_empty() {
+        return Ok(own);
+    }
+    if state.has(APP).is_some() {
+        if state.rules.allows(APP) {
+            own.works.push(Way::App);
+        } else {
+            own.out.push("your authenticator app".to_owned());
+        }
     }
     if state.methods.iter().all(|method| method.id == APP) {
-        return Ok(ways);
+        return Ok(own);
     }
-    let mut failed = None;
     for channel in registry().await?.channels() {
-        let Some(method) = has(channel.id()).filter(|_| state.rules.allows(channel.id())) else {
+        let Some(method) = state.has(channel.id()) else {
             continue;
         };
-        let Some(address) = address(&*channel, person, method.address.as_deref()) else {
-            continue;
-        };
-        match channel.ready().await {
-            Ok(true) => ways.push(Way::Channel { channel, address }),
-            Ok(false) => {}
-            Err(error) => {
-                let channel = channel.id();
-                tracing::error!(channel, %error, "Two-step sign-in: a channel couldn't say whether it can send");
-                failed = Some(error);
+        let address = address(&*channel, person, state, method.address.as_deref());
+        let way = address.filter(|_| state.rules.allows(channel.id()));
+        match way {
+            Some(address) if asking.is_ready(&*channel).await == Ready::Yes => {
+                own.works.push(Way::Channel { channel, address });
             }
+            _ => own.out.push(channel.label().to_owned()),
         }
     }
 
-    match failed {
-        Some(error) if ways.is_empty() => Err(error),
-        _ => Ok(ways),
-    }
-}
-
-/// What a role that must use a code means for somebody with no way of their own that works.
-pub(crate) enum Required {
-    /// None of their roles is named.
-    No,
-    /// One is, and their codes go to the address of their account.
-    ByEmail(Way),
-    /// One is, and no mail can be sent: they get in with the password alone. Asking for a code
-    /// that can't arrive would lock everyone out at once, whoever could mend it included.
-    ButNoMail,
+    Ok(own)
 }
 
 /// Whether one of the person's roles must use a code. Their roles are read only where any is named.
-pub(crate) async fn required(person: &Person, state: &State) -> laravel::Result<Required> {
-    if state.rules.roles.is_empty()
-        || !person
-            .roles()
-            .await?
-            .iter()
-            .any(|role| state.rules.roles.contains(role))
-    {
-        return Ok(Required::No);
-    }
+pub(crate) async fn must_use_a_code(person: &Person, state: &State) -> laravel::Result<bool> {
+    let named = &state.rules.roles;
+
+    Ok(!named.is_empty() && person.roles().await?.iter().any(|role| named.contains(role)))
+}
+
+/// Whether a code can go to the address of somebody's account.
+enum ByEmail {
+    Yes(Way),
+    /// This site certainly sends nobody a code by email.
+    NoMail,
+    /// The account has no address, or had none until one was given to it that no code proved.
+    NoAddress,
+    CantTell,
+}
+
+async fn by_email(person: &Person, state: &State, asking: &mut Asking) -> laravel::Result<ByEmail> {
     let Some(channel) = registry().await?.find(EMAIL).filter(|_| state.rules.allows(EMAIL)) else {
-        return Ok(Required::ButNoMail);
+        return Ok(ByEmail::NoMail);
     };
-    let Some(address) = address(&*channel, person, None) else {
-        return Ok(Required::ButNoMail);
-    };
-    if !channel.ready().await? {
-        return Ok(Required::ButNoMail);
+    match asking.is_ready(&*channel).await {
+        Ready::No => return Ok(ByEmail::NoMail),
+        Ready::CantTell => return Ok(ByEmail::CantTell),
+        Ready::Yes => {}
     }
 
-    Ok(Required::ByEmail(Way::Channel { channel, address }))
+    Ok(match address(&*channel, person, state, None) {
+        Some(address) => ByEmail::Yes(Way::Channel { channel, address }),
+        None => ByEmail::NoAddress,
+    })
 }
 
-/// The ways `person` can pass now, and whether they are ones they set up themselves.
+/// How a person stands at a sign-in.
+pub(crate) enum Stand {
+    /// Their password is enough. `required`: though a role of theirs must use a code.
+    Free { required: bool },
+    /// They type a code.
+    Asked {
+        /// The ways to get one, the best first. Without any, a backup code is the only one.
+        ways: Vec<Way>,
+        /// Whether the ways are of their own setting up.
+        own: bool,
+        /// Which of their own ways don't work now, in words.
+        out: Option<String>,
+    },
+    /// They need a code and there is no way to get one. Why, and what they can do.
+    Closed(String),
+}
+
+/// What somebody can do whom nothing on the page helps. Whoever runs the server is named last: on a site
+/// with one administrator, that is the way in.
+const WHO_HELPS: &str = "Ask somebody who manages users to reset your two-step sign-in. Whoever runs the server can do it \
+                         too, with the command otp:reset.";
+
+pub(crate) async fn stand(person: &Person, state: &State) -> laravel::Result<Stand> {
+    stand_with(person, state, &mut Asking::new()).await
+}
+
+/// The same with channels that were asked before.
+pub(crate) async fn stand_with(person: &Person, state: &State, asking: &mut Asking) -> laravel::Result<Stand> {
+    let own = own(person, state, asking).await?;
+    let out = (!own.out.is_empty()).then(|| format!("Not available right now: {}.", own.out.join(", ")));
+    if !own.works.is_empty() {
+        return Ok(Stand::Asked {
+            ways: own.works,
+            own: true,
+            out,
+        });
+    }
+    let set_up = state.is_set_up();
+    if !set_up && !must_use_a_code(person, state).await? {
+        return Ok(Stand::Free { required: false });
+    }
+    let by_email = by_email(person, state, asking).await?;
+    let stand = without_a_way_of_their_own(by_email, set_up, state.backups_left > 0, out);
+    if let Stand::Closed(why) = &stand {
+        tracing::warn!(
+            user = person.id(),
+            why,
+            "Two-step sign-in: somebody who needs a code can't get one and has no backup code, so they can't sign in. A \
+             reset on Edit User or `otp:reset` lets them in"
+        );
+    }
+
+    Ok(stand)
+}
+
+/// How somebody stands who needs a code while none of the ways they set up works, or who set none up.
 ///
-/// Without one, and with none required, the password is enough.
-pub(crate) async fn ways(person: &Person, state: &State) -> laravel::Result<(Vec<Way>, bool)> {
-    let own = own(person, state).await?;
-    if !own.is_empty() {
-        return Ok((own, true));
-    }
-    match required(person, state).await? {
-        Required::ByEmail(email) => return Ok((vec![email], false)),
-        Required::ButNoMail => tracing::warn!(
-            user = person.id(),
-            "Two-step sign-in: this person's role must use a code, they have no way of their own that works, and this \
-             site can't send them one by email, so their password alone let them in"
-        ),
-        Required::No if !state.methods.is_empty() => tracing::warn!(
-            user = person.id(),
-            "Two-step sign-in: this person set up a way to get codes and none of theirs works on this site now, so \
-             their password alone let them in"
-        ),
-        Required::No => {}
-    }
+/// One answer lets them in on their password: mail that certainly isn't sent, for somebody who never
+/// set anything up. Whoever did is asked for a backup code or not let in, however certain that is, and
+/// "I can't tell" is no "no" for anybody.
+fn without_a_way_of_their_own(by_email: ByEmail, set_up: bool, has_backups: bool, out: Option<String>) -> Stand {
+    let why = match by_email {
+        ByEmail::Yes(email) => {
+            return Stand::Asked {
+                ways: vec![email],
+                own: false,
+                out,
+            };
+        }
+        ByEmail::NoMail if !set_up => return Stand::Free { required: true },
+        _ if has_backups => {
+            return Stand::Asked {
+                ways: Vec::new(),
+                own: false,
+                out,
+            };
+        }
+        ByEmail::NoAddress => "You sign in with a code, and there is no email address known to be yours to send it to.",
+        ByEmail::NoMail => "You sign in with a code, and this site has no way to get you one now.",
+        ByEmail::CantTell => "You sign in with a code, and none can be sent right now. Try again later.",
+    };
+    let out = out.map(|out| format!(" {out}")).unwrap_or_default();
 
-    Ok((Vec::new(), false))
+    Stand::Closed(format!("{why}{out} {WHO_HELPS}"))
 }
+
+// ── Sending and checking ────────────────────────────────────────────────────────────────────
 
 /// The channel `way` and where it sends this person's codes for signing in. `None` when there is no
 /// such way for them now.
-async fn channel(
-    person: &Person,
-    state: &State,
-    way: &str,
-) -> laravel::Result<Option<(std::sync::Arc<dyn AnyChannel>, String)>> {
-    let (ways, _) = ways(person, state).await?;
+async fn channel(person: &Person, state: &State, way: &str) -> laravel::Result<Option<(Arc<dyn AnyChannel>, String)>> {
+    let Stand::Asked { ways, .. } = stand(person, state).await? else {
+        return Ok(None);
+    };
 
     Ok(ways.into_iter().find_map(|one| match one {
         Way::Channel { channel, address } if channel.id() == way => Some((channel, address)),
@@ -157,44 +294,84 @@ async fn channel(
     }))
 }
 
-/// Sends a code for signing in. `Err` is a refusal, in words for the person.
-pub(crate) async fn send(person: &Person, way: &str) -> laravel::Result<Result<(), &'static str>> {
-    let user = key(person)?;
-    let state = store::state(user, None).await?;
-    let Some((channel, address)) = channel(person, &state, way).await? else {
-        return Ok(Err("That way isn't available right now. Try another."));
+/// Why no code is looked at now, after too many wrong ones.
+fn too_many(tries: &Tries) -> Option<String> {
+    let wait = tries.wait()?;
+    let elsewhere = if tries.is_known() {
+        ""
+    } else {
+        ", and so does a browser you signed in with before"
     };
 
-    sent::send(Letter {
-        user,
-        channel: &*channel,
-        address: &address,
-        purpose: Purpose::SignIn,
-    })
-    .await
+    Some(format!(
+        "Too many wrong codes. Codes are looked at again in {wait}. A backup code works now{elsewhere}."
+    ))
 }
 
-/// Whether `code` lets `person` in by `way`. A right one is used up.
-pub(crate) async fn check(person: &Person, way: &str, code: &str) -> laravel::Result<bool> {
+/// Sends a code for signing in, or says why not.
+pub(crate) async fn send(person: &Person, way: &str, visit: &Visit) -> laravel::Result<Sending> {
     let user = key(person)?;
-    if way == BACKUP {
-        return backup(user, person.email().to_owned(), code.to_owned()).await;
-    }
-    let state = store::state(user, None).await?;
-    if way == APP {
-        return Ok(state.rules.allows(APP) && store::uses_app_code(user, &state, code).await?);
+    let state = store::state(user, Some(visit)).await?;
+    if let Some(why) = too_many(&state.tries) {
+        return Ok(Sending::Refused(why));
     }
     let Some((channel, address)) = channel(person, &state, way).await? else {
-        return Ok(false);
+        return Ok(Sending::Refused(NOT_A_WAY.to_owned()));
     };
     let letter = Letter {
         user,
         channel: &*channel,
         address: &address,
         purpose: Purpose::SignIn,
+        known: state.tries.is_known(),
     };
 
-    sent::redeem(&letter, code).await
+    Ok(match sent::send(person, letter).await? {
+        Ok(()) => Sending::Sent,
+        Err(refusal) => Sending::Refused(refusal.to_owned()),
+    })
+}
+
+/// Whether `code` lets `person` in by `way`. A right one is used up.
+pub(crate) async fn check(person: &Person, way: &str, code: &str, visit: &Visit) -> laravel::Result<Checked> {
+    let user = key(person)?;
+    if way == BACKUP {
+        return Ok(backup(user, person.email().to_owned(), code.to_owned()).await?.into());
+    }
+    let state = store::state(user, Some(visit)).await?;
+    if let Some(why) = too_many(&state.tries) {
+        return Ok(Checked::Refused(why));
+    }
+    let (right, went_to) = if way == APP {
+        let right = state.rules.allows(APP) && store::uses_app_code(user, &state, code).await?;
+        (right, None)
+    } else {
+        let Some((channel, address)) = channel(person, &state, way).await? else {
+            return Ok(Checked::Refused(NOT_A_WAY.to_owned()));
+        };
+        let letter = Letter {
+            user,
+            channel: &*channel,
+            address: &address,
+            purpose: Purpose::SignIn,
+            known: state.tries.is_known(),
+        };
+        let right = sent::redeem(&letter, code, Some(&state.tries)).await?;
+        (right, channel.asks_for().is_none().then_some(address))
+    };
+    if !right {
+        if state.tries.count().await? && people::is_told(user).await? {
+            let to = people::inbox(state.proved, person.email());
+            email::tell(user, to, Change::WrongCodes).await?;
+        }
+        return Ok(Checked::Wrong);
+    }
+    state.tries.forget().await?;
+    if let Some(address) = went_to.filter(|address| state.proved.as_ref() != Some(address)) {
+        people::proved(user, &address).await?;
+    }
+
+    Ok(Checked::Right)
 }
 
 /// Uses a backup code and tells its owner. It goes on when the browser hangs up: a code that was
@@ -204,7 +381,8 @@ async fn backup(user: i64, email: String, code: String) -> laravel::Result<bool>
         let Some(left) = store::uses_backup_code(user, &code).await? else {
             return Ok(false);
         };
-        email::tell(user, email, email::Change::BackupUsed(left)).await?;
+        let to = people::notices_go_to(user, &email).await?;
+        email::tell(user, to, Change::BackupUsed(left)).await?;
 
         Ok(true)
     })
@@ -214,4 +392,54 @@ async fn backup(user: i64, email: String, code: String) -> laravel::Result<bool>
 /// Whether nobody is asked for a code, by the word of whoever runs the site.
 pub(crate) fn switched_off() -> bool {
     config::disabled()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::email::Email;
+
+    /// Every way somebody can stand without one of their own that works.
+    #[test]
+    fn the_password_is_enough_for_nobody_who_set_something_up_or_whom_mail_may_reach() {
+        let email = || {
+            ByEmail::Yes(Way::Channel {
+                channel: Arc::new(Email),
+                address: "ada@example.com".to_owned(),
+            })
+        };
+        for (set_up, has_backups) in [(false, false), (true, false), (true, true)] {
+            let stand = without_a_way_of_their_own(email(), set_up, has_backups, None);
+            assert!(matches!(&stand, Stand::Asked { ways, own: false, .. } if ways.len() == 1));
+            for (name, by_email) in [
+                ("no mail", ByEmail::NoMail),
+                ("no address", ByEmail::NoAddress),
+                ("can't tell", ByEmail::CantTell),
+            ] {
+                let stand = without_a_way_of_their_own(by_email, set_up, has_backups, Some("Not now: Pager.".into()));
+                let found = match &stand {
+                    Stand::Free { required } => {
+                        assert!(required);
+                        "let in"
+                    }
+                    Stand::Asked { ways, own, out } => {
+                        assert!(ways.is_empty() && !own && out.is_some());
+                        "a backup code"
+                    }
+                    Stand::Closed(why) => {
+                        for part in ["Not now: Pager.", "Ask somebody who manages users", "otp:reset"] {
+                            assert!(why.contains(part), "{why}");
+                        }
+                        "closed"
+                    }
+                };
+                let expected = match (name, set_up, has_backups) {
+                    ("no mail", false, _) => "let in",
+                    (_, _, true) => "a backup code",
+                    _ => "closed",
+                };
+                assert_eq!(found, expected, "{name}, set up: {set_up}, backup codes: {has_backups}");
+            }
+        }
+    }
 }

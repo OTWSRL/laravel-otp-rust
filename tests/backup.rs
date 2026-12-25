@@ -16,18 +16,16 @@ async fn a_backup_code_signs_in_once_and_its_owner_is_told() -> laravel::Result<
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await;
         let (_, codes) = sets_up_an_app(&mut browser).await;
-        world.arrived();
+        world.told(1).await;
 
         let mut next = Browser::new(&app);
         next.sign_in(&ada).await;
         assert_eq!(next.ways().await, ["app", "backup"]);
         next.type_code("backup", "aaaaa-aaaaa").await.assert_guest();
-        assert!(world.arrived().is_empty());
         // However it was written down.
         let typed = format!(" {} ", codes[3].to_uppercase().replace('-', " "));
         next.type_code("backup", &typed).await.assert_authenticated_as(&ada);
-        let told = world.arrived();
-        assert_eq!(told.len(), 1);
+        let told = world.told(1).await;
         assert_eq!(told[0].subject, "[Acme] A backup code was used to sign in");
         assert!(told[0].text.contains("You have 9 left."), "{}", told[0].text);
         assert!(!told[0].text.contains(&codes[3]));
@@ -57,13 +55,13 @@ async fn new_codes_take_the_place_of_the_old_ones() -> laravel::Result<()> {
         assert_eq!(rows("otp_backup_codes").await?, 0);
 
         let (_, old) = sets_up_an_app(&mut browser).await;
-        world.arrived();
+        world.told(1).await;
         let made = browser.press("new_codes", json!({})).await;
         assert!(made.said().contains("The old ones stopped working."));
         let new = made.card().codes();
         assert_eq!(new.len(), 10);
         assert_eq!(rows("otp_backup_codes").await?, 10);
-        assert_eq!(world.subjects(), ["[Acme] New backup codes were made"]);
+        assert_eq!(world.told_of().await, "[Acme] New backup codes were made");
 
         let mut next = Browser::new(&app);
         next.sign_in(&ada).await;
@@ -75,16 +73,16 @@ async fn new_codes_take_the_place_of_the_old_ones() -> laravel::Result<()> {
     .await
 }
 
-/// They stand in for a way of one's own, and are offered with none.
+/// They stand in for a way of one's own while there are any, also when that way can't be used.
 #[laravel::test]
-async fn backup_codes_are_no_way_by_themselves() -> laravel::Result<()> {
+async fn backup_codes_stand_in_for_a_way_that_can_t_be_used() -> laravel::Result<()> {
     let world = World::default();
     let app = with(&world).create();
     app.scope(async || {
         let ada = account("Ada", "administrator").await?;
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await;
-        let (_, codes) = sets_up_an_app(&mut browser).await;
+        let (key, codes) = sets_up_an_app(&mut browser).await;
         // All used but one, the last isn't offered once it is used too.
         db::table("otp_backup_codes")
             .update(db::values! { used_at: laravel::now() })
@@ -95,13 +93,39 @@ async fn backup_codes_are_no_way_by_themselves() -> laravel::Result<()> {
         next.type_code("backup", &codes[0]).await.assert_guest();
         // New codes are made when a way is added and none is left.
         app.travel(1.seconds());
-        assert_eq!(sets_up_email(&mut browser, &world).await.len(), 10);
-        assert_eq!(rows("otp_backup_codes").await?, 10);
+        let codes = sets_up_email(&mut browser, &world).await;
+        assert_eq!((codes.len(), rows("otp_backup_codes").await?), (10, 10));
 
-        // Somebody whose only way is switched off isn't asked for a backup code either.
+        // Somebody whose ways are all switched off needs a code all the same.
         settings(&json!({ "way_app": "", "way_email": "" })).await?;
         let mut later = Browser::new(&app);
-        later.sign_in(&ada).await.assert_authenticated_as(&ada);
+        later.sign_in(&ada).await.assert_redirect_to(CODE).assert_guest();
+        assert_eq!(later.ways().await, ["backup"]);
+        assert_eq!(
+            later.page(CODE).await["props"]["options"]["note"],
+            "Not available right now: your authenticator app, Email."
+        );
+        // A way that is off is none, whatever is typed for it.
+        app.travel(30.seconds());
+        later.type_code("app", &app_shows(&key, 0)).await.assert_guest();
+        later.type_code("backup", &codes[0]).await.assert_authenticated_as(&ada);
+        let card = later.section("/admin/profile").await;
+        assert!(card.text().contains("you sign in with a backup code"), "{card:?}");
+
+        // Without one there is no way in, and the page says who can help.
+        db::table("otp_backup_codes").delete().await?;
+        let mut last = Browser::new(&app);
+        last.sign_in(&ada).await.assert_redirect_to(CODE).assert_guest();
+        assert!(last.ways().await.is_empty());
+        let words = last.page(CODE).await["props"]["options"]["note"].to_string();
+        for part in ["no way to get you one", "somebody who manages users", "otp:reset"] {
+            assert!(words.contains(part), "{words}");
+        }
+        for way in ["app", "backup", "email", ""] {
+            last.type_code(way, "000000").await.assert_guest();
+        }
+        let card = later.section("/admin/profile").await;
+        assert!(card.0.to_string().contains("you couldn't sign in again"), "{card:?}");
 
         Ok(())
     })

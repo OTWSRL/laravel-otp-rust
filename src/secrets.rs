@@ -37,6 +37,15 @@ pub(crate) fn six_digits() -> laravel::Result<String> {
     }
 }
 
+/// A random text nobody guesses, which only has to be another one each time.
+pub(crate) fn mark() -> laravel::Result<String> {
+    Ok(bytes::<16>()?.iter().fold(String::with_capacity(32), |mut hex, byte| {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    }))
+}
+
 /// A backup code, as it is read out: `abcde-fghjk`.
 pub(crate) fn backup_code() -> laravel::Result<String> {
     /// The largest multiple of 31 in a byte.
@@ -127,6 +136,81 @@ fn hashed(key: &str, parts: &[&str]) -> String {
         })
 }
 
+/// `text` without `secrets`, for the log. A service quotes what it was sent in its own spelling: in
+/// a URL, in capitals, a number without its plus or in groups. All of those are taken out.
+pub(crate) fn without(text: &str, secrets: &[&str]) -> String {
+    let mut text = text.to_owned();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        let digits: String = secret.chars().filter(char::is_ascii_digit).collect();
+        // Few digits are part of many a text that is no address.
+        if digits.len() >= 6 && !secret.contains(char::is_alphabetic) {
+            text = without_digits(&text, &digits);
+        }
+        for spelled in [(*secret).to_owned(), percent_encoded(secret)] {
+            text = without_letters(&text, &spelled);
+        }
+    }
+
+    text
+}
+
+fn percent_encoded(text: &str) -> String {
+    text.bytes()
+        .fold(String::with_capacity(text.len()), |mut encoded, byte| {
+            use std::fmt::Write as _;
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                encoded.push(char::from(byte));
+            } else {
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+            encoded
+        })
+}
+
+/// Takes `secret` out wherever it stands, in capitals or not.
+fn without_letters(text: &str, secret: &str) -> String {
+    // The same length in bytes: only plain letters change.
+    let (low, wanted) = (text.to_ascii_lowercase(), secret.to_ascii_lowercase());
+    let (mut left, mut from) = (String::with_capacity(text.len()), 0);
+    while let Some(at) = low[from..].find(&wanted) {
+        left.push_str(&text[from..from + at]);
+        left.push('…');
+        from += at + wanted.len();
+    }
+    left.push_str(&text[from..]);
+
+    left
+}
+
+/// Takes `digits` out wherever they stand one after the other, with what groups them or without.
+fn without_digits(text: &str, digits: &str) -> String {
+    let mut left = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let mut wanted = digits.chars().peekable();
+        let mut end = 0;
+        for (at, letter) in rest.char_indices() {
+            match wanted.peek() {
+                Some(digit) if letter == *digit => {
+                    wanted.next();
+                    end = at + letter.len_utf8();
+                }
+                Some(_) if at > 0 && " -.()/\u{a0}".contains(letter) => {}
+                _ => break,
+            }
+        }
+        if wanted.peek().is_none() {
+            left.push('…');
+            rest = &rest[end..];
+        } else {
+            left.push(first);
+            rest = &rest[first.len_utf8()..];
+        }
+    }
+
+    left
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -168,6 +252,37 @@ mod tests {
         for typed in ["", "abcde", "abcde-fghj", "abcde-fghjkm", "abcde-fghj0", "abcde-fghjé"] {
             assert_eq!(plain_backup_code(typed), None, "{typed}");
         }
+    }
+
+    #[test]
+    fn an_address_and_a_code_are_taken_out_of_a_log_line_however_they_are_spelled() {
+        let secrets = ["+15550101777", "123456"];
+        for (said, left) in [
+            ("no route to +15550101777", "no route to …"),
+            ("GET /send?to=%2B15550101777&text=123456", "GET /send?to=…&text=…"),
+            ("to 15550101777: refused", "to …: refused"),
+            ("(1) 555 010-1777, code 123 456.", "(…, code …."),
+            ("{\"to\":\"1.555.010.1777\"}", "{\"to\":\"…\"}"),
+            ("error 12345", "error 12345"),
+            ("", ""),
+        ] {
+            assert!(!without(said, &secrets).contains("5550101777"), "{said}");
+            assert_eq!(
+                without(said, &secrets).replace("+…", "…").replace("%2B…", "…"),
+                left,
+                "{said}"
+            );
+        }
+        let secrets = ["Ada.Smith@Example.com", ""];
+        for said in [
+            "<ada.smith@example.com>: 550",
+            "to=Ada.Smith%40Example.com",
+            "to=ada.smith%40EXAMPLE.com é",
+        ] {
+            assert!(!without(said, &secrets).to_lowercase().contains("smith"), "{said}");
+        }
+        assert_eq!(without("é 1", &["+15550101777"]), "é 1");
+        assert_eq!(without("mail 24 of 7", &["ada24.7000000@example.com"]), "mail 24 of 7");
     }
 
     #[test]

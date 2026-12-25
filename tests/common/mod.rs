@@ -6,15 +6,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use laravel::auth::{Auth, Authenticatable, RememberToken};
 use laravel::config::mail::MailerConfig;
-use laravel::db;
+use laravel::db::{self, Builder, Condition, Order};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::mail::{Email, SentMessage, Transport};
-use laravel::model::{self, create, model};
+use laravel::model::{self, create, model, update};
 use laravel::prelude::Params;
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
-use otwdesign_admin::Field;
+use laravel::time::ToSpan;
+use otwdesign_admin::{AdminUser, Field, NewUser, UserChanges, UserColumn};
 use otwdesign_otp::{Channel, Message, RegistersOtp};
 use serde_json::{Value, json};
 use spatie_permission::{HasRoles, PermissionRegistrar};
@@ -36,11 +37,61 @@ pub struct Account {
     pub password: PasswordHash,
     #[serde(skip)]
     pub remember_token: Option<RememberToken>,
-    /// The application's own mark, which neither the admin nor this package reads.
+    /// The application's own mark: its staff isn't on the admin's Users screen, and signs in there.
     pub staff: bool,
 }
 
-otwdesign_admin::admin_user!(Account, new { staff: false });
+impl AdminUser for Account {
+    fn admin_name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn admin_email(&self) -> String {
+        self.email.clone()
+    }
+
+    fn admin_users() -> Builder<Self> {
+        Self::query().filter(Self::staff.eq(false))
+    }
+
+    async fn admin_create(new: NewUser) -> laravel::Result<Self> {
+        create!(Account {
+            name: new.name,
+            email: new.email,
+            password: new.password,
+            staff: false,
+        })
+        .await
+    }
+
+    async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+        update!(self {
+            name: changes.name,
+            email: changes.email
+        })
+        .await?;
+        if let Some(password) = changes.password {
+            update!(self { password: password }).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn admin_delete(self) -> laravel::Result<()> {
+        self.delete().await
+    }
+
+    fn admin_search(search: &str) -> Option<Condition> {
+        Some(Self::name.contains(search) | Self::email.contains(search))
+    }
+
+    fn admin_order(column: UserColumn, _: bool) -> Option<Order> {
+        Some(match column {
+            UserColumn::Name => Self::name.asc(),
+            UserColumn::Email => Self::email.asc(),
+        })
+    }
+}
 
 /// An account with the role `role`, or with none when `role` is empty.
 pub async fn account(name: &str, role: &str) -> laravel::Result<Account> {
@@ -91,13 +142,15 @@ pub struct Arrived {
 impl Arrived {
     /// The six digits in it.
     pub fn code(&self) -> String {
-        let digits = |word: &str| word.trim_end_matches('.').to_owned();
+        self.digits().unwrap_or_else(|| panic!("no code in {}", self.text))
+    }
 
+    fn digits(&self) -> Option<String> {
         self.text
             .split_whitespace()
-            .map(digits)
+            .map(|word| word.trim_end_matches('.'))
             .find(|word| word.len() == 6 && word.bytes().all(|byte| byte.is_ascii_digit()))
-            .unwrap_or_else(|| panic!("no code in {}", self.text))
+            .map(str::to_owned)
     }
 }
 
@@ -121,22 +174,51 @@ impl World {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What arrived since the last look.
-    pub fn arrived(&self) -> Vec<Arrived> {
-        std::mem::take(&mut self.state().arrived)
+    /// The messages with a code that arrived since the last look. They are there when the request that
+    /// sent them is answered.
+    pub fn sent(&self) -> Vec<Arrived> {
+        self.taken(true)
     }
 
-    /// The code of the one message that arrived since the last look.
+    /// The code of the one message with one that arrived since the last look.
     pub fn code(&self) -> String {
-        let arrived = self.arrived();
-        assert_eq!(arrived.len(), 1, "one message: {arrived:?}");
+        let sent = self.sent();
+        assert_eq!(sent.len(), 1, "one message: {sent:?}");
 
-        arrived[0].code()
+        sent[0].code()
     }
 
-    /// The subjects of the mails that arrived since the last look.
-    pub fn subjects(&self) -> Vec<String> {
-        self.arrived().into_iter().map(|one| one.subject).collect()
+    /// The `many` mails without a code that arrive since the last look: what people are told of. They go
+    /// out beside the answer to the request, so they are waited for; and a moment longer, for one too
+    /// many.
+    pub async fn told(&self, many: usize) -> Vec<Arrived> {
+        let notices = || self.state().arrived.iter().filter(|one| one.digits().is_none()).count();
+        for _ in 0..500 {
+            if notices() >= many {
+                break;
+            }
+            laravel::task::sleep(20.milliseconds()).await;
+        }
+        laravel::task::sleep(50.milliseconds()).await;
+        let told = self.taken(false);
+        assert_eq!(told.len(), many, "{told:?}");
+
+        told
+    }
+
+    /// The subject of the one such mail.
+    pub async fn told_of(&self) -> String {
+        self.told(1).await.remove(0).subject
+    }
+
+    fn taken(&self, with_a_code: bool) -> Vec<Arrived> {
+        let mut state = self.state();
+        let (taken, left) = std::mem::take(&mut state.arrived)
+            .into_iter()
+            .partition(|one| one.digits().is_some() == with_a_code);
+        state.arrived = left;
+
+        taken
     }
 }
 
@@ -247,6 +329,21 @@ async fn own_sign_in(auth: Auth<Account>, Params(id): Params<i64>) -> laravel::R
     Ok("Signed in.")
 }
 
+/// What the application's own page about one's account takes.
+#[laravel::input]
+struct Changed {
+    email: Option<String>,
+}
+
+/// That page: whoever is signed in there changes the address of their account, and is asked for no code.
+async fn own_profile(auth: Auth<Account>, request: laravel::prelude::Request) -> laravel::Result<&'static str> {
+    let email = request.parse::<Changed>()?.email.unwrap_or_default();
+    let mut account = auth.user().await?.expect("somebody who is signed in");
+    update!(account { email: email }).await?;
+
+    Ok("Changed.")
+}
+
 /// A host whose mails go to `world`, with the admin and nothing of this package.
 pub fn without(world: &World) -> ApplicationBuilder {
     let (connection, url) = database();
@@ -279,6 +376,7 @@ pub fn without(world: &World) -> ApplicationBuilder {
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.get("/own-sign-in/{id}", own_sign_in);
+                route.post("/own-profile", own_profile);
             });
         })
 }
@@ -611,7 +709,7 @@ pub async fn sets_up_an_app(browser: &mut Browser<'_>) -> (String, Vec<String>) 
 
 /// Sets email up the same way, and gives the backup codes.
 pub async fn sets_up_email(browser: &mut Browser<'_>, world: &World) -> Vec<String> {
-    world.arrived();
+    world.sent();
     let card = browser.press("start", json!({ "way": "email" })).await.card();
     let values = also(&card.button("confirm", "email").unwrap(), &[("code", &world.code())]);
     let done = browser.press("confirm", values).await;
@@ -621,7 +719,7 @@ pub async fn sets_up_email(browser: &mut Browser<'_>, world: &World) -> Vec<Stri
 
 /// Sets the pager up with `number`, and gives the backup codes.
 pub async fn sets_up_a_pager(browser: &mut Browser<'_>, world: &World, number: &str) -> Vec<String> {
-    world.arrived();
+    world.sent();
     let card = browser.press("start", json!({ "way": "pager" })).await.card();
     let send = card.button("send", "pager").expect("a button that sends");
     let card = browser.press("send", also(&send, &[("number", number)])).await.card();

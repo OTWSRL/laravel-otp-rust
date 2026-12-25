@@ -4,13 +4,14 @@
 use std::marker::PhantomData;
 
 use laravel::console::{Command, Console, clap};
-use laravel::db;
+use laravel::db::{self, Builder};
 use laravel::event::Event;
 use laravel::model::Deleted;
 use otwdesign_admin::{AdminUser, IntegerKey};
 
 use crate::email::{self, Change};
-use crate::store;
+use crate::store::{self, Gone};
+use crate::{channel, people};
 
 /// Reset one person's two-step sign-in.
 ///
@@ -40,18 +41,27 @@ impl<U: AdminUser> Command for Reset<U> {
                 return Ok(1);
             }
         };
-        let to = user.map(|user| user.admin_email());
-        let known = to.is_some();
-        let gone = db::transaction(async move |_| {
-            let gone = store::forget(id).await?;
-            if let Some(to) = to.filter(|_| gone.set_up) {
-                email::tell(id, to, Change::Reset).await?;
-            }
-
-            Ok(gone)
+        let email = user.map(|user| user.admin_email());
+        let known = email.is_some();
+        let now_is = email.clone();
+        let Was { gone, codes_went_to } = db::transaction(async move |_| match email {
+            Some(email) => reset(id, &email).await,
+            // Nobody is there to be told, or to keep a row for.
+            None => Ok(Was {
+                gone: store::forget(id).await?,
+                codes_went_to: None,
+            }),
         })
         .await?;
-        if gone.set_up || (gone.codes && !known) {
+        if let (Some(before), Some(now_is)) = (&codes_went_to, &now_is) {
+            console.warn(format!(
+                "Codes by email went to {} until now, and go to the account's address, {}, from now on. No code ever came \
+                 back from that one: make sure that it is theirs.",
+                if before.is_empty() { "no address".to_owned() } else { channel::masked(before) },
+                channel::masked(now_is)
+            ));
+        }
+        if gone.set_up || codes_went_to.is_some() || (gone.left && !known) {
             tracing::info!(user = id, "Two-step sign-in: somebody's was reset from the console");
             console.success(format!("The two-step sign-in of the user {id} was reset."));
         } else if known {
@@ -67,11 +77,46 @@ impl<U: AdminUser> Command for Reset<U> {
     }
 }
 
+/// What there was before a reset.
+pub(crate) struct Was {
+    gone: Gone,
+    /// Where codes by email went, when that was another address than their account's.
+    codes_went_to: Option<String>,
+}
+
+/// Resets somebody whose account has the address `email`, and tells them. Inside a transaction.
+///
+/// Where their codes went to another address, both are told: the one before is the one that is known
+/// to be theirs.
+pub(crate) async fn reset(user: i64, email: &str) -> laravel::Result<Was> {
+    let before = people::codes_go_to(user).await?;
+    let gone = store::reset(user).await?;
+    let codes_went_to = before.filter(|before| !people::same(before, email));
+    if let Some(before) = codes_went_to.as_ref().filter(|before| email::usable(before).is_some()) {
+        let change = if gone.set_up { Change::Reset } else { Change::Moved };
+        email::tell(user, before.clone(), change).await?;
+    }
+    if gone.set_up {
+        email::tell(user, email.to_owned(), Change::Reset).await?;
+    }
+
+    Ok(Was { gone, codes_went_to })
+}
+
 enum Found<U> {
     /// Their key, and themselves unless only what this package kept of them is left.
     One(i64, Option<U>),
     None,
     Several,
+}
+
+/// The users table itself, and not `admin_users`: whom the application leaves out there signs in as
+/// well, and can be reset nowhere but here.
+fn users<U: AdminUser>() -> laravel::Result<Builder> {
+    Ok(match U::META.connection {
+        Some(connection) => db::connection(connection)?.table(U::META.table),
+        None => db::table(U::META.table),
+    })
 }
 
 async fn find<U: AdminUser>(named: &str) -> laravel::Result<Found<U>> {
@@ -80,20 +125,17 @@ async fn find<U: AdminUser>(named: &str) -> laravel::Result<Found<U>> {
         let Ok(id) = named.parse() else {
             return Ok(Found::None);
         };
-        return Ok(Found::One(
-            id,
-            U::admin_users().filter(U::META.key.eq(key)).first().await?,
-        ));
+        return Ok(Found::One(id, users::<U>()?.filter(U::META.key.eq(key)).first().await?));
     }
     let Some(like) = U::admin_search(named).filter(|_| named.contains('@')) else {
         return Ok(Found::None);
     };
-    let mut same: Vec<U> = U::admin_users()
+    let mut same: Vec<U> = users::<U>()?
         .filter(like)
-        .get()
+        .get::<U>()
         .await?
         .into_iter()
-        .filter(|user| user.admin_email().eq_ignore_ascii_case(named))
+        .filter(|user| people::same(&user.admin_email(), named))
         .collect();
     let Some(user) = same.pop() else {
         return Ok(Found::None);

@@ -55,8 +55,10 @@ for pid in $pids; do
 done
 status=0
 python3 -I tests/races.py "$database" "$@" || status=$?
-# An answer that was an error is one the log explains.
-if grep -hE ' ERROR ' target/races-8981.log target/races-8982.log; then
+# An answer that was an error is one the log explains. But for one: the framework counts a sign-in in its cache table,
+# where MySQL may end one of two that count the same thing at once. That one is refused, and nobody is let in by it.
+if grep -hE ' ERROR ' target/races-8981.log target/races-8982.log |
+    grep -vE 'Deadlock found.*SQL: insert ignore into `cache`'; then
     echo "The copies logged the errors above on $database." >&2
     status=1
 fi

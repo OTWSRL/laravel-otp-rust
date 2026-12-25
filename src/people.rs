@@ -16,7 +16,7 @@ use otwdesign_admin::{AdminUser, EmailChangedByManager, Person, change_within};
 use crate::channel::Channel;
 use crate::email::{self, Change, Email};
 use crate::store::{self, now};
-use crate::{engine, secrets, sent};
+use crate::{engine, reset, secrets, sent};
 
 pub(crate) const TABLE: &str = "otp_people";
 
@@ -281,6 +281,13 @@ pub(crate) async fn address_changed<U: AdminUser>(event: Event<Updated<U>>) -> l
         return needs_none(&person, &state).await;
     }
     if state.proved.is_some() {
+        return Ok(());
+    }
+    // The framework tells of a change to an account that is gone as well. The row, where it is there, is held by
+    // this change already; and only a read that holds it sees a deletion that this change began before.
+    let account = reset::users::<U>()?.filter(col(U::META.key.name()).eq(user));
+    let there: Option<i64> = account.lock_for_update().value(U::META.key.name()).await?;
+    if there.is_none() {
         return Ok(());
     }
 

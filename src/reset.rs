@@ -198,7 +198,7 @@ enum Found<U> {
 
 /// The users table itself, and not `admin_users`: whom the application leaves out there signs in as
 /// well, and can be reset nowhere but here.
-fn users<U: AdminUser>() -> laravel::Result<Builder> {
+pub(crate) fn users<U: AdminUser>() -> laravel::Result<Builder> {
     Ok(match U::META.connection {
         Some(connection) => db::connection(connection)?.table(U::META.table),
         None => db::table(U::META.table),

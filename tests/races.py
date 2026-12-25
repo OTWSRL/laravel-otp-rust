@@ -509,6 +509,24 @@ def a_deletion_that_is_not_kept_yet(rounds):
             check(left == 0, f"{left} rows of {table} are left of somebody who is gone: {answers}")
 
 
+def an_account_that_is_saved_after_it_was_deleted(rounds):
+    """The application saves an address of an account that it read before somebody deleted it: the framework tells of
+    a change all the same, and nothing is written about somebody who is gone."""
+    admin = Browser(1)
+    admin.sign_in("ada-chromium@example.test")
+    for nth in range(rounds):
+        email, user = CROWD.person()
+        browser, _, _ = with_an_app(email)
+        answers = at_once([
+            lambda: browser.send("/own-address", {"email": f"moved{nth}@example.test", "takes": "3000"})[0],
+            lambda: time.sleep(1) or admin.send("/admin/users/bulk", [("action", "delete"), ("ids[]", str(user))])[0],
+        ])
+        check(one(f"select count(*) from accounts where id = {user}") == 0, f"the account is gone: {answers}")
+        for table in TABLES:
+            left = one(f"select count(*) from {table} where user_id = {user}")
+            check(left == 0, f"{left} rows of {table} are left of somebody who is gone: {answers}")
+
+
 def the_last_way_beside_the_rule_that_needs_it(rounds):
     """Somebody takes their last way away while a role of theirs is named: they were asked whether it may go before
     the rule was there."""
@@ -584,6 +602,7 @@ if DATABASE != "sqlite":
         ("somebody is deleted, and what they do meanwhile", somebody_who_is_deleted, 4),
         ("a way turned on behind what takes all away", a_way_beside_what_takes_all_away, 4),
         ("what somebody does whose deletion isn't kept yet", a_deletion_that_is_not_kept_yet, 2),
+        ("an account that is saved after it was deleted", an_account_that_is_saved_after_it_was_deleted, 2),
         ("a last way beside the rule that needs it", the_last_way_beside_the_rule_that_needs_it, 3),
         ("a first code beside another address", a_first_code_beside_another_address, 8),
     ]

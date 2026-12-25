@@ -7,7 +7,7 @@ use laravel::console::{Command, Console, clap};
 use laravel::db::{self, Builder};
 use laravel::event::Event;
 use laravel::model::Deleted;
-use otwdesign_admin::{AdminUser, IntegerKey, Person, by_mail, change_within};
+use otwdesign_admin::{AdminUser, IntegerKey, Made, NotKnown, Person, by_mail, made_within};
 
 use crate::email::{self, Change};
 use crate::people;
@@ -60,7 +60,7 @@ impl<U: AdminUser> Command for Reset<U> {
         };
         let (person, to_the_account) = (Person::of(&user).await?, self.to_the_account);
         let email = person.email().to_owned();
-        let did = change_within(store::A_CHANGE_TAKES, async move {
+        let did = made_within(store::A_CHANGE_TAKES, async move |_| {
             store::hold_unread().await?;
             if !person.is_there().await? {
                 return Ok(Did::Gone);
@@ -71,7 +71,21 @@ impl<U: AdminUser> Command for Reset<U> {
 
             reset(id, person.email()).await.map(Did::Reset)
         });
-        let was = match did.await? {
+        let was_reset = |did: &Did, kept: Option<&'static str>| {
+            if let Did::Reset(was) = did
+                && was.is_something()
+            {
+                tracing::info!(
+                    user = id,
+                    kept,
+                    "Two-step sign-in: somebody's was reset from the console"
+                );
+            }
+        };
+        let Some(did) = known(did.await?, was_reset, console)? else {
+            return Ok(1);
+        };
+        let was = match did {
             Did::Reset(was) => was,
             Did::GoesElsewhere(goes) => {
                 console.error(format!(
@@ -94,13 +108,12 @@ impl<U: AdminUser> Command for Reset<U> {
                  make sure that it was them who asked for the link.",
             );
         }
-        if !was.gone.set_up && was.codes_went_to.is_none() && !was.by_mail {
+        if !was.is_something() {
             console.info(format!(
                 "The user {id} has set up no two-step sign-in. There was nothing to reset."
             ));
             return Ok(0);
         }
-        tracing::info!(user = id, "Two-step sign-in: somebody's was reset from the console");
         console.success(format!("The two-step sign-in of the user {id} was reset."));
         // Waited for, and not left behind as after a request: this process ends here.
         let mut told = true;
@@ -117,14 +130,42 @@ impl<U: AdminUser> Command for Reset<U> {
     }
 }
 
+/// Writes the lines of a change and gives what it made. `None` when the database didn't say whether it is kept: whoever
+/// runs the command is told what to do then, since nobody is told by mail of a reset that may not have been made.
+fn known<T>(
+    made: Made<T>,
+    lines: impl FnOnce(&T, Option<&'static str>),
+    console: &mut Console,
+) -> laravel::Result<Option<T>> {
+    match made.said(lines) {
+        Err(error) if error.is::<NotKnown>() => {
+            console.error(
+                "The database did not say whether this was made. Nobody was told of it by mail. Please run it again. If \
+                 there is nothing to reset then, the first one was made: tell them yourself.",
+            );
+
+            Ok(None)
+        }
+        known => known.map(Some),
+    }
+}
+
 /// For somebody who is gone, deleted past the application's model: only what this package kept of them is left.
 async fn left_behind(id: i64, console: &mut Console) -> laravel::Result<u8> {
-    let gone = change_within(store::A_CHANGE_TAKES, store::forget(id)).await?;
+    let gone = made_within(store::A_CHANGE_TAKES, async move |_| store::forget(id).await).await?;
+    let was_removed = |gone: &Gone, kept: Option<&'static str>| {
+        if gone.set_up || gone.left {
+            tracing::info!(
+                user = id,
+                kept,
+                "Two-step sign-in: what was left of somebody was removed from the console"
+            );
+        }
+    };
+    let Some(gone) = known(gone, was_removed, console)? else {
+        return Ok(1);
+    };
     if gone.set_up || gone.left {
-        tracing::info!(
-            user = id,
-            "Two-step sign-in: what was left of somebody was removed from the console"
-        );
         console.success(format!("What was left of the user {id}, who is gone, was removed."));
         return Ok(0);
     }
@@ -144,6 +185,11 @@ pub(crate) struct Was {
 }
 
 impl Was {
+    /// Whether there was anything to reset.
+    fn is_something(&self) -> bool {
+        self.gone.set_up || self.codes_went_to.is_some() || self.by_mail
+    }
+
     /// The mails that tell of it. Where their codes went to another address, both are told: the one before is the
     /// one that is known to be theirs.
     pub(crate) fn told(self) -> Vec<(String, Change)> {

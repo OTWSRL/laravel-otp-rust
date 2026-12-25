@@ -2,22 +2,39 @@
 //! foreign key: that table is the application's, and its name isn't known when these are made.
 
 use laravel::db::Transaction;
+use otwdesign_admin::begin_again;
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    // On MySQL and MariaDB a run that was cut short has left some of these.
+    let without_a_row = [
+        "otp_people",
+        "otp_tries",
+        "otp_methods",
+        "otp_backup_codes",
+        "otp_codes",
+        "otp_browsers",
+    ];
+    begin_again(tx, &without_a_row).await?;
+
     // One row, which is there from the start: what the settings screen saves, as JSON. It is read
     // in the same statement as a person's ways.
-    tx.schema()
-        .create("otp_settings", |table| {
-            table.charset("utf8mb4");
-            table.id();
-            table.text("choices");
-            // A random text, another one from when every remembered browser is to be asked again.
-            table.string("mark").length(32).nullable();
-        })
-        .await?;
-    tx.query("INSERT INTO otp_settings (id, choices) VALUES (1, '{}')")
-        .insert()
-        .await?;
+    if !tx.schema().has_table("otp_settings").await? {
+        tx.schema()
+            .create("otp_settings", |table| {
+                table.charset("utf8mb4");
+                table.id();
+                table.text("choices");
+                // A random text, another one from when every remembered browser is to be asked again.
+                table.string("mark").length(32).nullable();
+            })
+            .await?;
+    }
+    let row: Option<i64> = tx.query("SELECT id FROM otp_settings WHERE id = 1").scalar().await?;
+    if row.is_none() {
+        tx.query("INSERT INTO otp_settings (id, choices) VALUES (1, '{}')")
+            .insert()
+            .await?;
+    }
 
     // What there is about a person once a code was theirs, beside their ways.
     tx.schema()

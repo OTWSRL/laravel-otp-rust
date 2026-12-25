@@ -2,6 +2,8 @@
 //! keeps the mails, and a pager that keeps the pages.
 #![allow(dead_code)]
 
+pub mod log;
+
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use laravel::auth::{Auth, Authenticatable, RememberToken};
@@ -448,13 +450,18 @@ async fn own_profile_that_asks(
 
 /// A host whose mails go to `world`, with the admin and nothing of this package.
 pub fn without(world: &World) -> ApplicationBuilder {
-    let (connection, url) = database();
+    host(world, &database().1).refresh_database()
+}
+
+/// The same on the database at `url`, with nothing of a test's own around what it does there.
+fn host(world: &World, url: &str) -> ApplicationBuilder {
+    let (connection, _) = database();
     let world = world.clone();
 
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("DB_CONNECTION", &connection)
-        .with_env("DATABASE_URL", &url)
+        .with_env("DATABASE_URL", url)
         .with_env("ADMIN_NAME", "Acme")
         .with_env("MAIL_MAILER", "post")
         .with_env("QUEUE_CONNECTION", "sync")
@@ -462,7 +469,6 @@ pub fn without(world: &World) -> ApplicationBuilder {
             config.mail.add_mailer("post", MailerConfig::custom("post"));
         })
         .with_migrations(migrations())
-        .refresh_database()
         .with_auth(|auth, _| {
             auth.session::<model::Users<Account>>();
         })
@@ -487,9 +493,72 @@ pub fn without(world: &World) -> ApplicationBuilder {
 
 /// The same with this package.
 pub fn with(world: &World) -> ApplicationBuilder {
-    without(world).with_providers(|providers| {
+    with_this_package(without(world))
+}
+
+fn with_this_package(host: ApplicationBuilder) -> ApplicationBuilder {
+    host.with_providers(|providers| {
         providers.add(otwdesign_otp::service_provider::<Account>());
     })
+}
+
+/// A database that only one test uses, for what the framework's own copies aren't for: tables that are made and dropped,
+/// which on MySQL and MariaDB ends the transaction a test runs in, or a connection that breaks.
+pub struct Own {
+    there: Application,
+    name: &'static str,
+    /// Where it is, as `scheme://user@host:port/name`.
+    pub url: String,
+}
+
+impl Own {
+    pub async fn new(world: &World, name: &'static str) -> laravel::Result<Self> {
+        let (connection, url) = database();
+        let there = host(world, &url).create();
+        let url = if connection == "sqlite" {
+            let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.sqlite"));
+            let _ = std::fs::remove_file(&file);
+
+            format!("sqlite://{}?mode=rwc", file.display())
+        } else {
+            let (server, _) = url.rsplit_once('/').expect("the address names a database");
+
+            format!("{server}/{name}")
+        };
+        let own = Self { there, name, url };
+        own.run("drop database if exists").await?;
+        own.run("create database").await?;
+
+        Ok(own)
+    }
+
+    async fn run(&self, sql: &str) -> laravel::Result<()> {
+        if database().0 == "sqlite" {
+            return Ok(());
+        }
+        let sql = db::AssertSqlSafe(format!("{sql} {}", self.name));
+
+        self.there
+            .scope(async || db::default_connection()?.query(sql).unprepared().await.map(drop))
+            .await
+    }
+
+    /// The host with this package, on it or on what stands in front of it at `url`.
+    pub fn app(world: &World, url: &str) -> Application {
+        with_this_package(host(world, url)).create()
+    }
+
+    /// Takes it away, once `app` has let go of it.
+    pub async fn drop(self, app: &Application) -> laravel::Result<()> {
+        app.scope(async || {
+            db::manager().shutdown().await;
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+        self.run("drop database if exists").await
+    }
 }
 
 /// The same with a pager beside the email, which works.

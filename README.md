@@ -35,6 +35,9 @@ cargo run -- migrate          # the seven otp_ tables
 cargo run -- admin:install    # the capability manage_two_step, for administrators
 ```
 
+A `migrate` that is cut short, by a stopped deployment say, is made good by the next one. MySQL and MariaDB have some of
+the tables by then; those are made again, and never one that has somebody's rows.
+
 Three things of the application's are needed:
 
 - **`APP_KEY`.** The secrets of authenticator apps are encrypted with it, and codes are kept as hashes made with it.
@@ -187,7 +190,8 @@ statement that reads a person's ways, so a sign-in costs one statement and not t
   address than their account's, it changes nothing, shows both and ends with 1: whoever has their password may have typed
   the one the account has now. Ask them which one is theirs, some other way than by either address. If it is the
   account's, add `--to-the-account`; if it isn't, put theirs back first. It says when the mail that tells them couldn't
-  be sent.
+  be sent. When the connection to the database breaks as the reset is to be kept, nobody may know whether it was. The
+  command then says so and ends with 1, and so does its line in the log: run it again.
 - **Nobody can:** set `OTP_DISABLED=true` in the environment and restart. Nobody is asked for a code while it is set,
   the log says so at each start, and nothing anybody set up is lost. Remove it when the settings are mended.
 

@@ -26,6 +26,7 @@ async fn seed(#[arg(long, default_value_t = 0)] crowd: u32, console: &mut Consol
             ("Bo Admin", ADMINISTRATOR),
             ("Eve Editor", EDITOR),
             ("Art Editor", EDITOR),
+            ("Lou Editor", EDITOR),
         ] {
             let first = name.split(' ').next().unwrap_or(name).to_lowercase();
             people.push((name.to_owned(), format!("{first}-{browser}@example.test"), role));

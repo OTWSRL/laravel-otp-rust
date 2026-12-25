@@ -225,6 +225,50 @@ test("another package's channel is set up with an address of its own, and a role
     expect(heard).toEqual([]);
 });
 
+test("whoever lost their password isn't let in by a code that goes where the link went", async ({ page }) => {
+    const ANOTHER = 'e2e-only-password-2';
+    const lou = account('lou');
+    await signIn(page, lou);
+    await page.goto('/admin/profile');
+    await row(page, 'Email').getByRole('button', { name: 'Set up' }).click();
+    await section(page).getByLabel('Code').fill(await codeSentTo(lou));
+    await section(page).getByRole('button', { name: 'Turn on' }).click();
+    await expect(section(page).getByRole('listitem')).toHaveCount(10);
+    const [backup] = await section(page).getByRole('listitem').allInnerTexts();
+
+    await anew(page);
+    await page.goto('/admin/login');
+    await page.getByRole('link', { name: 'Lost your password?' }).click();
+    await page.getByLabel('Email Address').fill(lou);
+    await page.getByRole('button', { name: 'Get New Password' }).click();
+    const link = () => sentTo(lou).flatMap((sent) => sent.text.match(/http\S+#\S+/) ?? []);
+    await expect.poll(() => link().length).toBe(1);
+    await page.goto(link()[0]!);
+    await page.getByLabel('New password', { exact: true }).fill(ANOTHER);
+    await page.getByLabel('Confirm new password').fill(ANOTHER);
+    await page.getByRole('button', { name: 'Save Password' }).click();
+    await expect(page).toHaveURL('/admin/login');
+
+    // The password alone opens nothing, and the page says why no code came and what to use instead.
+    await signIn(page, lou, ANOTHER);
+    await expect(page).toHaveURL('/admin/login/code');
+    await expect(page.getByText('You set your password by a link in an email')).toBeVisible();
+    await expect(page.getByText('Enter one of your backup codes.')).toBeVisible();
+    expect(sentTo(lou).filter((sent) => /sign-in code|code to sign in/i.test(sent.subject ?? ''))).toHaveLength(0);
+    await page.getByLabel('Code').fill(backup!);
+    await page.getByLabel('Code').press('Enter');
+    await expect(page).toHaveURL('/admin');
+
+    // Once they got in by another way, a code by email counts again.
+    const before = sentTo(lou).flatMap((sent) => sent.text.match(/\b\d{6}\b/g) ?? []).length;
+    await anew(page);
+    await signIn(page, lou, ANOTHER);
+    await expect(page.getByText('Enter the 6-digit code we sent to l•••@example.test.')).toBeVisible();
+    await page.getByLabel('Code').fill(await codeSentTo(lou, before + 1));
+    await page.getByRole('button', { name: 'Verify' }).click();
+    await expect(page).toHaveURL('/admin');
+});
+
 test('the code page and the section fit a phone', async ({ page }) => {
     await page.setViewportSize({ width: 360, height: 740 });
     await signIn(page, account('eve'));

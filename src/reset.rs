@@ -7,24 +7,37 @@ use laravel::console::{Command, Console, clap};
 use laravel::db::{self, Builder};
 use laravel::event::Event;
 use laravel::model::Deleted;
-use otwdesign_admin::{AdminUser, IntegerKey};
+use otwdesign_admin::{AdminUser, IntegerKey, Person, change_within};
 
 use crate::email::{self, Change};
+use crate::people;
 use crate::store::{self, Gone};
-use crate::{channel, people};
 
 /// Reset one person's two-step sign-in.
 ///
 /// It takes away the ways they set up, their backup codes and their remembered browsers, as the
 /// button on Edit User does, and tells them by email. They set it up again on their Profile. Whether
-/// their role must use a code is not changed: then their codes go to their email address.
+/// their role must use a code is not changed: then their codes go to their account's email address.
 #[derive(clap::Parser)]
 #[command(name = "otp:reset")]
 pub(crate) struct Reset<U: AdminUser> {
     /// The person's id in the users table, or the email address they sign in with.
     person: String,
+    /// Reset them also when their codes go to another address than their account's: once they are reset, codes go to the
+    /// account's. Ask them first which one is theirs.
+    #[arg(long)]
+    to_the_account: bool,
     #[arg(skip)]
     user: PhantomData<U>,
+}
+
+/// What came of it.
+enum Did {
+    Reset(Was),
+    /// Nothing: codes go to this address, and would go to another.
+    GoesElsewhere(String),
+    /// They were deleted meanwhile.
+    Gone,
 }
 
 impl<U: AdminUser> Command for Reset<U> {
@@ -41,40 +54,76 @@ impl<U: AdminUser> Command for Reset<U> {
                 return Ok(1);
             }
         };
-        let email = user.map(|user| user.admin_email());
-        let known = email.is_some();
-        let now_is = email.clone();
-        let Was { gone, codes_went_to } = db::transaction(async move |_| match email {
-            Some(email) => reset(id, &email).await,
-            // Nobody is there to be told, or to keep a row for.
-            None => Ok(Was {
-                gone: store::forget(id).await?,
-                codes_went_to: None,
-            }),
-        })
-        .await?;
-        if let (Some(before), Some(now_is)) = (&codes_went_to, &now_is) {
-            console.warn(format!(
-                "Codes by email went to {} until now, and go to the account's address, {}, from now on. No code ever came \
-                 back from that one: make sure that it is theirs.",
-                if before.is_empty() { "no address".to_owned() } else { channel::masked(before) },
-                channel::masked(now_is)
-            ));
-        }
-        if gone.set_up || codes_went_to.is_some() || (gone.left && !known) {
-            tracing::info!(user = id, "Two-step sign-in: somebody's was reset from the console");
-            console.success(format!("The two-step sign-in of the user {id} was reset."));
-        } else if known {
+        let Some(user) = user else {
+            return left_behind(id, console).await;
+        };
+        let (person, to_the_account) = (Person::of(&user).await?, self.to_the_account);
+        let email = person.email().to_owned();
+        let did = change_within(store::A_CHANGE_TAKES, async move {
+            store::hold_unread().await?;
+            if !person.is_there().await? {
+                return Ok(Did::Gone);
+            }
+            if !to_the_account && let Some(goes) = goes_elsewhere(id, person.email()).await? {
+                return Ok(Did::GoesElsewhere(goes));
+            }
+
+            reset(id, person.email()).await.map(Did::Reset)
+        });
+        let was = match did.await? {
+            Did::Reset(was) => was,
+            Did::GoesElsewhere(goes) => {
+                console.error(format!(
+                    "Codes by email go to {} and not to the account's address, {email}: that one is new, and no code ever \
+                     came back from it. A reset would send them there. Nothing was changed. Ask them which one is \
+                     theirs, some other way than by either address. If it is the account's, run this again with \
+                     --to-the-account. If it isn't, somebody else has changed it: put theirs back first.",
+                    if goes.is_empty() { "no address" } else { &goes },
+                ));
+                return Ok(1);
+            }
+            Did::Gone => {
+                console.error("They were deleted meanwhile. Nothing was changed.");
+                return Ok(1);
+            }
+        };
+        if !was.gone.set_up && was.codes_went_to.is_none() {
             console.info(format!(
                 "The user {id} has set up no two-step sign-in. There was nothing to reset."
             ));
-        } else {
-            console.error("Nobody has that id or that email address. Nothing was changed.");
-            return Ok(1);
+            return Ok(0);
+        }
+        tracing::info!(user = id, "Two-step sign-in: somebody's was reset from the console");
+        console.success(format!("The two-step sign-in of the user {id} was reset."));
+        // Waited for, and not left behind as after a request: this process ends here.
+        let mut told = true;
+        for (to, change) in was.told() {
+            told &= email::told(id, &to, &change).await;
+        }
+        if !told {
+            console.warn(
+                "The mail that tells them couldn't be sent, and the application's log says why. Tell them yourself.",
+            );
         }
 
         Ok(0)
     }
+}
+
+/// For somebody who is gone, deleted past the application's model: only what this package kept of them is left.
+async fn left_behind(id: i64, console: &mut Console) -> laravel::Result<u8> {
+    let gone = change_within(store::A_CHANGE_TAKES, store::forget(id)).await?;
+    if gone.set_up || gone.left {
+        tracing::info!(
+            user = id,
+            "Two-step sign-in: what was left of somebody was removed from the console"
+        );
+        console.success(format!("What was left of the user {id}, who is gone, was removed."));
+        return Ok(0);
+    }
+    console.error("Nobody has that id or that email address. Nothing was changed.");
+
+    Ok(1)
 }
 
 /// What there was before a reset.
@@ -82,25 +131,48 @@ pub(crate) struct Was {
     gone: Gone,
     /// Where codes by email went, when that was another address than their account's.
     codes_went_to: Option<String>,
+    email: String,
 }
 
-/// Resets somebody whose account has the address `email`, and tells them. Inside a transaction.
-///
-/// Where their codes went to another address, both are told: the one before is the one that is known
-/// to be theirs.
-pub(crate) async fn reset(user: i64, email: &str) -> laravel::Result<Was> {
-    let before = people::codes_go_to(user).await?;
-    let gone = store::reset(user).await?;
-    let codes_went_to = before.filter(|before| !people::same(before, email));
-    if let Some(before) = codes_went_to.as_ref().filter(|before| email::usable(before).is_some()) {
-        let change = if gone.set_up { Change::Reset } else { Change::Moved };
-        email::tell(user, before.clone(), change).await?;
-    }
-    if gone.set_up {
-        email::tell(user, email.to_owned(), Change::Reset).await?;
-    }
+impl Was {
+    /// The mails that tell of it. Where their codes went to another address, both are told: the one before is the
+    /// one that is known to be theirs.
+    pub(crate) fn told(self) -> Vec<(String, Change)> {
+        let Self {
+            gone,
+            codes_went_to,
+            email,
+        } = self;
+        let before = codes_went_to.filter(|before| email::usable(before).is_some());
+        let mut told: Vec<(String, Change)> = before
+            .map(|before| (before, if gone.set_up { Change::Reset } else { Change::Moved }))
+            .into_iter()
+            .collect();
+        if gone.set_up {
+            told.push((email, Change::Reset));
+        }
 
-    Ok(Was { gone, codes_went_to })
+        told
+    }
+}
+
+/// Resets somebody whose account has the address `email`. Inside a transaction, and whoever is to hear of it is
+/// told once that is kept.
+pub(crate) async fn reset(user: i64, email: &str) -> laravel::Result<Was> {
+    let codes_went_to = goes_elsewhere(user, email).await?;
+
+    Ok(Was {
+        gone: store::reset(user).await?,
+        codes_went_to,
+        email: email.to_owned(),
+    })
+}
+
+/// Where somebody's codes by email go, when that is another address than their account's, `email`.
+async fn goes_elsewhere(user: i64, email: &str) -> laravel::Result<Option<String>> {
+    Ok(people::codes_go_to(user)
+        .await?
+        .filter(|goes| !people::same(goes, email)))
 }
 
 enum Found<U> {

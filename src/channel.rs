@@ -52,8 +52,9 @@ pub trait Channel: Send + Sync + 'static {
     fn label(&self) -> &str;
 
     /// The field in which a person types where their codes go. `None` sends them to the address of
-    /// their account: the one a code proved to be theirs last, and until one did the one the account
-    /// has when the code is sent.
+    /// their account: the one a code by email proved to be theirs last, and until one did the one the account
+    /// has when the code is sent. [`address`](Self::address) may give that a form of its service's, which is this
+    /// channel's alone: a code that comes back from there proves nothing about anybody's mail.
     fn asks_for(&self) -> Option<Field> {
         None
     }

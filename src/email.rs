@@ -138,22 +138,7 @@ impl Change {
 pub(crate) async fn tell(user: i64, to: String, change: Change) -> laravel::Result<()> {
     db::after_commit(async move || {
         let queued = laravel::task::background(async move {
-            // One that can't be told may arrive, so it is sent.
-            if reaches_people().await == Reach::Nobody {
-                tracing::warn!(
-                    user,
-                    "Two-step sign-in: this site's mail reaches nobody now, so nobody was told of a change to their \
-                     sign-in"
-                );
-                return Ok(());
-            }
-            let (subject, text) = change.words();
-            let mailed = Mailed::new()
-                .subject(format!("[{}] {subject}", config::site()))
-                .text(text);
-            if let Err(error) = mail::to(to.as_str()).queue(mailed).await {
-                not_told(user, &without(&format!("{error:#}"), &[&to]));
-            }
+            told(user, &to, &change).await;
 
             Ok(())
         });
@@ -164,6 +149,29 @@ pub(crate) async fn tell(user: i64, to: String, change: Change) -> laravel::Resu
         Ok(())
     })
     .await
+}
+
+/// Tells them now, and says whether the mail is on its way: handed to the queue, or sent where the queue does it
+/// at once. Why it isn't is in the log.
+pub(crate) async fn told(user: i64, to: &str, change: &Change) -> bool {
+    // One that can't be told may arrive, so it is sent.
+    if reaches_people().await == Reach::Nobody {
+        tracing::warn!(
+            user,
+            "Two-step sign-in: this site's mail reaches nobody now, so nobody was told of a change to their sign-in"
+        );
+        return false;
+    }
+    let (subject, text) = change.words();
+    let mailed = Mailed::new()
+        .subject(format!("[{}] {subject}", config::site()))
+        .text(text);
+    let queued = mail::to(to).queue(mailed).await;
+    if let Err(error) = &queued {
+        not_told(user, &without(&format!("{error:#}"), &[to]));
+    }
+
+    queued.is_ok()
 }
 
 fn not_told(user: i64, error: &str) {

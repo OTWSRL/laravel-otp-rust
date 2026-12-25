@@ -265,6 +265,70 @@ async fn an_address_that_was_noted_is_forgotten_while_the_password_is_enough() -
     .await
 }
 
+/// The same for an address that was noted when a role was named, and with somebody who never opens the admin while
+/// their password is enough.
+#[laravel::test]
+async fn an_address_of_a_rule_that_is_gone_is_forgotten_with_the_next_change() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let eve = account("Eve", "editor").await?;
+        let editors = role("editor").await?;
+        let mut manager = Browser::new(&app);
+        manager.sign_in(&ada).await;
+        for named in [&editors, ""] {
+            saves(&mut manager, &[("roles", named)])
+                .await
+                .assert_redirect_to(SETTINGS);
+            assert_eq!(proved(&eve).await?.as_deref(), Some("eve@example.test"));
+        }
+        changes_their_address(&app, &eve, "eve.two@example.test").await;
+        saves(&mut manager, &[("roles", &editors)])
+            .await
+            .assert_redirect_to(SETTINGS);
+        assert_eq!(proved(&eve).await?.as_deref(), Some("eve.two@example.test"));
+        world.sent();
+        let mut hers = Browser::new(&app);
+        hers.sign_in(&as_it_is(&eve).await?).await.assert_redirect_to(CODE);
+        assert_eq!(world.sent()[0].to, "eve.two@example.test");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Nobody's address is noted for a rule that was never kept.
+#[laravel::test]
+async fn a_rule_that_is_refused_notes_nobody_s_address() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let eve = account("Eve", "editor").await?;
+        let editors = role("editor").await?;
+        // A session from before she set an app up is sent to the code page instead.
+        let mut before = Browser::new(&app);
+        before.sign_in(&ada).await;
+        let mut hers = Browser::new(&app);
+        hers.sign_in(&ada).await;
+        sets_up_an_app(&mut hers).await;
+        saves(&mut before, &[("roles", &editors)])
+            .await
+            .assert_redirect_to(CODE);
+        // And one that has the wrong password.
+        saves_with(&mut hers, &[("roles", &editors)], "wrong-horse").await;
+        assert_eq!(proved(&eve).await?, None);
+        saves(&mut hers, &[("roles", &editors)])
+            .await
+            .assert_redirect_to(SETTINGS);
+        assert_eq!(proved(&eve).await?.as_deref(), Some("eve@example.test"));
+
+        Ok(())
+    })
+    .await
+}
+
 /// A page of the application's that asks, as the README has it, is closed to whoever has the password alone.
 #[laravel::test]
 async fn a_page_that_asks_for_the_second_step_is_closed_without_it() -> laravel::Result<()> {
@@ -362,6 +426,110 @@ async fn an_address_a_manager_gives_is_where_codes_go() -> laravel::Result<()> {
         sets_up_email(&mut browser, &world).await;
         changes_their_address(&app, &ada, THIEF).await;
         assert_eq!(proved(&ada).await?.as_deref(), Some("ada@example.test"));
+
+        Ok(())
+    })
+    .await
+}
+
+/// A mail for the address before can still be on its way then, or a set-up be begun with it: neither makes that one
+/// theirs again.
+#[laravel::test]
+async fn nothing_that_was_sent_to_the_address_before_counts_after_a_manager_gave_another() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let eve = account("Eve", "editor").await?;
+        let ben = account("Ben", "editor").await?;
+        let mut manager = Browser::new(&app);
+        manager.sign_in(&ada).await;
+
+        // Eve pressed Email, and types the code after the change.
+        let mut hers = Browser::new(&app);
+        hers.sign_in(&eve).await;
+        let card = hers.press("start", json!({ "way": "email" })).await.card();
+        let typed = also(&card.button("confirm", "email").unwrap(), &[("code", &world.code())]);
+        let begun = db::table("otp_people")
+            .filter(col("user_id").eq(eve.id))
+            .value::<Option<String>>("begun");
+        let begun = begun.await?.flatten();
+        saves_the_address(&mut manager, &eve, "eve.new@example.test").await;
+        let left = db::table("otp_people")
+            .filter(col("user_id").eq(eve.id))
+            .value::<Option<String>>("begun");
+        assert_eq!(left.await?.flatten(), None, "it is begun no more");
+        let refused = hers.press("confirm", typed.clone()).await.refused();
+        assert!(refused.contains("Start again"), "{refused}");
+        assert_eq!((proved(&eve).await?, rows("otp_methods").await?), (None, 0));
+        // The same when the press wrote what it had begun a moment after the change.
+        db::table("otp_people")
+            .filter(col("user_id").eq(eve.id))
+            .update(db::values! { begun: begun })
+            .await?;
+        db::table("otp_codes")
+            .update(db::values! { used_at: None::<i64> })
+            .await?;
+        let refused = hers.press("confirm", typed).await.refused();
+        assert!(refused.contains("Start again"), "{refused}");
+        assert_eq!((proved(&eve).await?, rows("otp_methods").await?), (None, 0));
+
+        // Ben has to type a code, and it went to the address before.
+        settings(&json!({ "roles": role("editor").await? })).await?;
+        let mut his = Browser::new(&app);
+        his.sign_in(&ben).await.assert_redirect_to(CODE);
+        let code = world.code();
+        saves_the_address(&mut manager, &ben, "ben.new@example.test").await;
+        his.type_code("email", &code).await.assert_guest();
+        assert_eq!(proved(&ben).await?, None);
+        app.travel(61.seconds());
+        world.sent();
+        his.sign_in(&as_it_is(&ben).await?).await.assert_redirect_to(CODE);
+        assert_eq!(world.sent()[0].to, "ben.new@example.test");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever has a manager's session can type any address. A mail goes to one that is somebody's, by a code that came
+/// back or because no manager gave it, and to no other.
+#[laravel::test]
+async fn an_address_nobody_proved_is_told_nothing_when_a_manager_gives_the_next() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let eve = account("Eve", "editor").await?;
+        settings(&json!({ "roles": role("editor").await? })).await?;
+        let mut manager = Browser::new(&app);
+        manager.sign_in(&ada).await;
+        for number in 1..=5 {
+            saves_the_address(
+                &mut manager,
+                &as_it_is(&eve).await?,
+                &format!("typed{number}@elsewhere.test"),
+            )
+            .await;
+        }
+        assert_eq!(
+            as_it_is(&eve).await?.email,
+            "typed5@elsewhere.test",
+            "{}",
+            said(manager.last())
+        );
+        // Hers is told, which was there before any of them.
+        let told = world.told(1).await;
+        assert_eq!(told[0].to, "eve@example.test");
+
+        let now = as_it_is(&eve).await?;
+        let mut hers = Browser::new(&app);
+        hers.sign_in(&now).await.assert_redirect_to(CODE);
+        hers.type_code("email", &world.code())
+            .await
+            .assert_authenticated_as(&now);
+        saves_the_address(&mut manager, &now, "eve@example.test").await;
+        assert_eq!(world.told(1).await[0].to, "typed5@elsewhere.test");
 
         Ok(())
     })

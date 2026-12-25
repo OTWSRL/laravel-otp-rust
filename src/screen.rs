@@ -1,6 +1,5 @@
 //! The settings screen: Users → Two-step sign-in.
 
-use std::collections::BTreeSet;
 use std::marker::PhantomData;
 
 use laravel::db;
@@ -138,24 +137,33 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
     }
 
     /// A rule that asks its own maker for a code they can't get would leave nobody to take it back.
-    /// Where mail doesn't arrive after all, that is everyone the rule names.
+    /// Where mail doesn't arrive after all, that is everyone the rule names. And nobody turns off the last way
+    /// of their own that works: one that is there still and out of order, or of a package that is gone, is
+    /// none.
     async fn check(&self, values: &Values, by: &Person) -> laravel::Result<Result<(), Invalid>> {
         let rules = match judged(values) {
             Ok(rules) => rules,
             Err(invalid) => return Ok(Err(invalid)),
         };
-        if names_a_role_of(&rules, by).await? {
-            let state = store::state_under(engine::key(by)?, &rules).await?;
-            let own = engine::own(by, &state, &mut Asking::new()).await?;
-            if own.works.is_empty() {
-                return Ok(Err(Invalid::field(ROLES, NEEDS_A_WAY)));
-            }
+        let user = engine::key(by)?;
+        let then = store::state_under(user, &rules).await?;
+        let mut asking = Asking::new();
+        if !engine::own(by, &then, &mut asking).await?.works.is_empty() {
+            return Ok(Ok(()));
         }
-        // Whoever must use a code from now on gets it where they are reached today, whatever is changed
-        // before they sign in for the first time. Written here, in front of the lock, for there may be many.
-        let named = Rules::stored(&store::choices().await?).map_or_else(|_| BTreeSet::new(), |rules| rules.roles);
-        let new: Vec<String> = rules.roles.difference(&named).cloned().collect();
-        people::note_addresses::<U>(&new).await?;
+        if names_a_role_of(&rules, by).await? {
+            return Ok(Err(Invalid::field(ROLES, NEEDS_A_WAY)));
+        }
+        // Settings that can't be read take nothing away when they are replaced.
+        if !then.methods.is_empty()
+            && let Ok(stored) = Rules::stored(&store::choices().await?)
+            && !engine::own(by, &store::state_under(user, &stored).await?, &mut asking)
+                .await?
+                .works
+                .is_empty()
+        {
+            return Ok(Err(Invalid::form(TURNS_YOURS_OFF)));
+        }
 
         Ok(Ok(()))
     }
@@ -179,7 +187,10 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
         db::after_commit(async move || {
             say(&by, before.as_ref(), &now);
 
-            Ok(())
+            // Whoever must use a code gets it where they are reached today, whatever is changed before they
+            // sign in for the first time. For every role that is named, so a save that was cut short here is
+            // mended by the next.
+            people::note_addresses::<U>(now.roles.into_iter().collect()).await
         })
         .await?;
 

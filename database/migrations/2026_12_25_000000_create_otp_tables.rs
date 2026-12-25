@@ -31,6 +31,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.text("address").nullable();
             // Whether a code that was sent there came back.
             table.boolean("reached").default(false);
+            // Whether the account's address is one that somebody who manages users typed.
+            table.boolean("given").default(false);
             // A random text, another one from when this person's browsers are to be asked again.
             table.string("mark").length(32).nullable();
             // Which set-up they began last: only that one can be finished, and once.

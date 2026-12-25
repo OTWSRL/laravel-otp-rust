@@ -325,8 +325,8 @@ pub(crate) async fn send(person: &Person, way: &str, visit: &Visit) -> laravel::
     };
     let letter = Letter {
         user,
-        channel: &*channel,
-        address: &address,
+        channel,
+        address,
         purpose: Purpose::SignIn,
         known: state.tries.is_known(),
     };
@@ -347,36 +347,60 @@ pub(crate) async fn check(person: &Person, way: &str, code: &str, visit: &Visit)
     if let Some(why) = too_many(&state.tries) {
         return Ok(Checked::Refused(why));
     }
-    let (right, went_to) = if way == APP {
-        let right = state.rules.allows(APP) && store::uses_app_code(user, &state, code).await?;
-        (right, None)
+    let right = if way == APP {
+        state.rules.allows(APP) && store::uses_app_code(user, &state, code).await?
     } else {
         let Some((channel, address)) = channel(person, &state, way).await? else {
             return Ok(Checked::Refused(NOT_A_WAY.to_owned()));
         };
+        let shows = proves_the_address(&*channel) && (!state.reached || state.proved.as_ref() != Some(&address));
         let letter = Letter {
             user,
-            channel: &*channel,
-            address: &address,
+            channel,
+            address,
             purpose: Purpose::SignIn,
             known: state.tries.is_known(),
         };
-        let right = sent::redeem(&letter, code, Some(&state.tries)).await?;
-        (right, channel.asks_for().is_none().then_some(address))
+        if shows {
+            shows_the_address(person, letter, code.to_owned(), state.tries.clone()).await?
+        } else {
+            sent::redeem(&letter, code, Some(&state.tries)).await?
+        }
     };
     if !right {
-        if state.tries.count().await? && people::is_told(user).await? {
+        if state.tries.count().await? && people::is_told(person).await? {
             let to = people::inbox(state.proved, person.email());
             email::tell(user, to, Change::WrongCodes).await?;
         }
         return Ok(Checked::Wrong);
     }
     state.tries.forget().await?;
-    if let Some(address) = went_to.filter(|address| !state.reached || state.proved.as_ref() != Some(address)) {
-        people::proved(user, &address).await?;
-    }
 
     Ok(Checked::Right)
+}
+
+/// Whether a code that came back by `channel` shows that the mail of the account's address reaches the person.
+/// Only one by email does. Another channel may send to the account as well and have the address in a form of its
+/// service's: that says where a chat goes, and nothing of a mail.
+pub(crate) fn proves_the_address(channel: &dyn AnyChannel) -> bool {
+    channel.id() == EMAIL
+}
+
+/// The same as [`sent::redeem`], for the first code from an address, which is noted as theirs with it. Both are
+/// one change: a manager who gives them another address at this moment ends the code or finds the note, and
+/// the address before isn't theirs again.
+async fn shows_the_address(person: &Person, letter: Letter, code: String, tries: Tries) -> laravel::Result<bool> {
+    let right = store::note(person, async move {
+        people::hold(letter.user).await?;
+        let right = sent::redeem(&letter, &code, Some(&tries)).await?;
+        if right {
+            people::proved(letter.user, &letter.address).await?;
+        }
+
+        Ok(right)
+    });
+
+    Ok(right.await?.unwrap_or_default())
 }
 
 /// Uses a backup code and tells its owner. It goes on when the browser hangs up: a code that was

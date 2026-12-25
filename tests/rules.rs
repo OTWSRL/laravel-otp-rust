@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use laravel::db;
+use laravel::db::{self, col};
 use laravel::time::ToSpan;
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
@@ -462,6 +462,52 @@ async fn nobody_turns_off_every_way_they_have_themselves() -> laravel::Result<()
             .await
             .assert_redirect_to(SETTINGS);
         assert_eq!(stored().await?["way_app"], "");
+
+        Ok(())
+    })
+    .await
+}
+
+/// One that is set up and doesn't work is no other one: a channel that is out of order, or whose package is gone.
+#[laravel::test]
+async fn nobody_turns_off_the_last_way_of_theirs_that_works() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with_pager(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        sets_up_an_app(&mut browser).await;
+        sets_up_a_pager(&mut browser, &world, "5551234").await;
+        let refused_to = async |browser: &mut Browser<'_>, why: &str| {
+            let refused = said(saves(browser, &[("way_app", "")]).await);
+            assert!(
+                refused.contains("turns off every way you set up for yourself"),
+                "{why}: {refused}"
+            );
+            assert_eq!(stored().await?, json!({}), "{why}");
+
+            Ok::<_, laravel::Error>(())
+        };
+        for ready in [Some(false), None] {
+            world.state().pager_ready = ready;
+            refused_to(&mut browser, &format!("{ready:?}")).await?;
+        }
+        world.state().pager_ready = Some(true);
+        let pager = || db::table("otp_methods").filter(col("method").is_in(["pager", "gone"]));
+        pager().update(db::values! { method: "gone" }).await?;
+        refused_to(&mut browser, "its package is gone").await?;
+        pager().update(db::values! { method: "pager" }).await?;
+        saves(&mut browser, &[("way_app", "")])
+            .await
+            .assert_redirect_to(SETTINGS);
+        assert_eq!(stored().await?["way_app"], "");
+        // What was off before takes nothing away, so everything else can be changed.
+        world.state().pager_ready = Some(false);
+        saves(&mut browser, &[("remember_days", "7")])
+            .await
+            .assert_redirect_to(SETTINGS);
+        assert_eq!(stored().await?["remember_days"], "7");
 
         Ok(())
     })

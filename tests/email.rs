@@ -62,7 +62,7 @@ async fn email_is_set_up_with_a_code_sent_there_and_sends_one_at_each_sign_in() 
         let hashes: Vec<String> = db::table("otp_codes").pluck("code_hash").await?;
         assert!(hashes.iter().all(|hash| hash.len() == 64));
         let there: Vec<String> = db::table("otp_codes").pluck("sent_to").await?;
-        assert!(there.iter().all(|to| to.len() == 64 && !to.contains("ada")));
+        assert!(there.iter().all(|to| to.len() == 64 && !to.contains('@')));
         // Within the minute no other code goes out, and the one that was used is no code any more.
         let mut reader = Browser::new(&app);
         reader.sign_in(&ada).await;
@@ -265,7 +265,7 @@ async fn without_a_mailer_that_reaches_people_email_is_no_way() -> laravel::Resu
         assert!(words.contains("otp:reset") && words.contains("Email"), "{words}");
         // The session that was open shows it, and what was set up can be taken away there.
         let card = browser.section("/admin/profile").await;
-        assert!(card.row("Email").unwrap().contains("not in use on this site"));
+        assert!(card.row("Email").unwrap().contains("not working right now"));
         assert!(card.has("remove", "email"));
 
         Ok(())

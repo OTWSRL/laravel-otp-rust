@@ -181,16 +181,21 @@ async fn by_email(person: &Person, state: &State, asking: &mut Asking) -> larave
     let Some(channel) = registry().await?.find(EMAIL).filter(|_| state.rules.allows(EMAIL)) else {
         return Ok(ByEmail::NoMail);
     };
-    match asking.is_ready(&*channel).await {
-        Ready::No => return Ok(ByEmail::NoMail),
-        Ready::CantTell => return Ok(ByEmail::CantTell),
-        Ready::Yes => {}
-    }
+    let ready = asking.is_ready(&*channel).await;
+    let way = address(&*channel, person, state, None).map(|address| Way::Channel { channel, address });
 
-    Ok(match address(&*channel, person, state, None) {
-        Some(address) => ByEmail::Yes(Way::Channel { channel, address }),
-        None => ByEmail::NoAddress,
-    })
+    Ok(ByEmail::of(ready, way))
+}
+
+impl ByEmail {
+    fn of(ready: Ready, way: Option<Way>) -> Self {
+        match (ready, way) {
+            (Ready::No, _) => Self::NoMail,
+            (Ready::CantTell, _) => Self::CantTell,
+            (Ready::Yes, Some(way)) => Self::Yes(way),
+            (Ready::Yes, None) => Self::NoAddress,
+        }
+    }
 }
 
 /// How a person stands at a sign-in.
@@ -398,6 +403,17 @@ pub(crate) fn switched_off() -> bool {
 mod tests {
     use super::*;
     use crate::email::Email;
+
+    /// A channel that can't say whether it can send has not said no.
+    #[test]
+    fn only_a_certain_no_is_no_mail() {
+        let way = || Some(Way::App);
+        assert!(matches!(ByEmail::of(Ready::No, way()), ByEmail::NoMail));
+        assert!(matches!(ByEmail::of(Ready::CantTell, way()), ByEmail::CantTell));
+        assert!(matches!(ByEmail::of(Ready::CantTell, None), ByEmail::CantTell));
+        assert!(matches!(ByEmail::of(Ready::Yes, way()), ByEmail::Yes(Way::App)));
+        assert!(matches!(ByEmail::of(Ready::Yes, None), ByEmail::NoAddress));
+    }
 
     /// Every way somebody can stand without one of their own that works.
     #[test]

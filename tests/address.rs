@@ -7,6 +7,7 @@ use common::*;
 use laravel::db::{self, col};
 use laravel::time::ToSpan;
 use serde_json::json;
+use spatie_permission::HasRoles;
 
 const THIEF: &str = "thief@elsewhere.test";
 
@@ -194,7 +195,8 @@ async fn the_people_of_a_role_are_reached_where_they_were_when_it_was_named() ->
             assert_eq!(world.sent()[0].to, person.email);
         }
 
-        // Another role later says nothing about whom the first one named.
+        // Another role later says nothing about whom the first one named, whoever holds both.
+        eve.assign_role("author").await?;
         let both = format!("{},{}", role("editor").await?, role("author").await?);
         saves(&mut browser, &[("roles", &both)])
             .await

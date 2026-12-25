@@ -132,6 +132,28 @@ async fn backup_codes_stand_in_for_a_way_that_can_t_be_used() -> laravel::Result
     .await
 }
 
+/// Whoever has nothing left but backup codes is asked for one, where no code can be sent too: they set
+/// something up once, and the password alone isn't enough.
+#[laravel::test]
+async fn backup_codes_alone_are_asked_for() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("MAIL_MAILER", "log").create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        let (_, codes) = sets_up_an_app(&mut browser).await;
+        db::table("otp_methods").delete().await?;
+        let mut next = Browser::new(&app);
+        next.sign_in(&ada).await.assert_redirect_to(CODE).assert_guest();
+        assert_eq!(next.ways().await, ["backup"]);
+        next.type_code("backup", &codes[0]).await.assert_authenticated_as(&ada);
+
+        Ok(())
+    })
+    .await
+}
+
 /// Somebody else's code is none of one's own, though both are in one table.
 #[laravel::test]
 async fn a_backup_code_is_one_person_s() -> laravel::Result<()> {

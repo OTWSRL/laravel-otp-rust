@@ -148,6 +148,24 @@ async fn whatever_asks_everybody_again_ends_remember_me_too() -> laravel::Result
             .assert_redirect_to(SETTINGS);
         comes_back(&app, &passes).await.assert_redirect_to(CODE);
 
+        // Somebody who set nothing up and gets their codes by email has a pass too, and no mark of their own yet:
+        // a manager's reset ends it.
+        let cyd = account("Cyd", "administrator").await?;
+        app.travel(61.seconds());
+        world.sent();
+        let mut his = Browser::new(&app);
+        let form = [("email", cyd.email.as_str()), ("password", PASSWORD), ("remember", "1")];
+        his.post("/admin/login", &form).await.assert_redirect_to(CODE);
+        his.type_code("email", &world.code())
+            .await
+            .assert_authenticated_as(&cyd);
+        his.get("/admin").await.assert_ok();
+        let of_his = ["remember_web", "admin_passed"].map(|name| (name, his.holds(name).expect(name)));
+        comes_back(&app, &of_his).await.assert_ok();
+        let reset = format!("/admin/users/{}/sections/two_step/reset", cyd.id);
+        manager.press_at_with_password(&reset, json!({})).await.card();
+        comes_back(&app, &of_his).await.assert_redirect_to(CODE);
+
         // The same number of days again asks nobody.
         let passes = remembers(Some(&key)).await;
         saves(&mut manager, &[("remember_days", "7")])

@@ -192,6 +192,38 @@ async fn whoever_has_the_password_keeps_nobody_out() -> laravel::Result<()> {
     .await
 }
 
+/// Whoever has the password can fill nobody's inbox with codes that aren't looked at.
+#[laravel::test]
+async fn no_code_is_sent_while_none_is_looked_at() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        sets_up_email(&mut browser, &world).await;
+        app.travel(61.minutes());
+        guesses(&app, &ada, "email", 5).await?;
+        assert_eq!(world.sent().len(), 1, "one a minute");
+        for minutes in [2, 4, 6] {
+            app.travel(minutes.minutes());
+            laravel::cache::flush().await?;
+            let mut thief = Browser::new(&app);
+            thief.sign_in(&ada).await.assert_redirect_to(CODE);
+            assert!(said(thief.last()).contains(WRONG), "{}", said(thief.last()));
+            let refused = said(thief.send_code("email").await);
+            assert!(refused.contains(WRONG), "{refused}");
+            assert!(world.sent().is_empty(), "after {minutes} more minutes");
+        }
+        app.travel(4.minutes());
+        Browser::new(&app).sign_in(&ada).await;
+        assert_eq!(world.sent().len(), 1, "the wait is over");
+
+        Ok(())
+    })
+    .await
+}
+
 /// A code that went to a browser nobody passed in is no code for one of its owner's, and the other way
 /// round: else one of them would use up the other's tries.
 #[laravel::test]

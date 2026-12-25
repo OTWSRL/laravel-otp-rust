@@ -32,6 +32,13 @@ impl Queries {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// How many of those since the last look ask where a password came from.
+    fn of_the_password(&self) -> usize {
+        let asks = |sql: &String| sql.contains("admin_password_links");
+
+        self.take().iter().filter(|sql| asks(sql)).count()
+    }
+
     /// Those since the last look that name a table of this package's.
     fn own(&self) -> Vec<String> {
         self.take().into_iter().filter(|sql| sql.contains("otp_")).collect()
@@ -155,6 +162,47 @@ async fn each_step_of_a_sign_in_and_each_screen_runs_what_is_written_here() -> l
         queries.take();
         Browser::new(&app).sign_in(&ada).await;
         assert_eq!(queries.own().len(), 6);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whether a password came by mail is asked only where a code would go to the account's address, and
+/// once for a request.
+#[laravel::test]
+async fn where_a_password_came_from_is_asked_only_for_a_code_by_email() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let (ada, eve) = (account("Ada", "administrator").await?, account("Eve", "editor").await?);
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        let (key, _) = sets_up_an_app(&mut browser).await;
+        let mut hers = Browser::new(&app);
+        hers.sign_in(&eve).await;
+        sets_up_email(&mut hers, &world).await;
+        app.travel(61.seconds());
+
+        let queries = Queries::listen();
+        let mut next = Browser::new(&app);
+        next.sign_in(&ada).await;
+        assert_eq!(queries.of_the_password(), 0, "a sign-in that waits for an app's code");
+        next.type_code("app", &app_shows(&key, 0)).await;
+        next.page(&format!("/admin/users/{}/edit", ada.id)).await;
+
+        let mut next = Browser::new(&app);
+        queries.take();
+        next.sign_in(&eve).await;
+        assert_eq!(queries.of_the_password(), 1, "a sign-in that sends a code");
+        next.page(CODE).await;
+        assert_eq!(queries.of_the_password(), 1, "the code page");
+        next.type_code("email", &world.code())
+            .await
+            .assert_authenticated_as(&eve);
+        assert_eq!(queries.of_the_password(), 1, "a code that was sent");
+        next.page("/admin/profile").await;
+        assert_eq!(queries.of_the_password(), 0, "Profile");
 
         Ok(())
     })

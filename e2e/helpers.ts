@@ -45,10 +45,10 @@ export function appShows(secret: string, steps = 0): string {
     return String(code).padStart(6, '0');
 }
 
-export async function signIn(page: Page, email: string) {
+export async function signIn(page: Page, email: string, password = PASSWORD) {
     await page.goto('/admin/login');
     await page.getByLabel('Email Address').fill(email);
-    await page.getByLabel('Password', { exact: true }).fill(PASSWORD);
+    await page.getByLabel('Password', { exact: true }).fill(password);
     await page.getByRole('button', { name: 'Log In' }).click();
     await expect(page).not.toHaveURL('/admin/login');
 }

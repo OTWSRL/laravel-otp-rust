@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::channel::{AnyChannel, Purpose};
 use crate::email::{self, Change};
-use crate::engine::{self, Asking, Ready, Stand, Way};
+use crate::engine::{self, Asking, Out, Ready, Stand, Way};
 use crate::names::APP;
 use crate::sent::{self, Letter};
 use crate::store::{self, Confirmed, Kept, NewCodes, State, Taken};
@@ -195,7 +195,7 @@ async fn own_card(about: &About, state: &State) -> laravel::Result<Card> {
         card = card.text("On: after your password, you're asked for a code.");
     } else {
         card = match engine::stand_with(about.person(), state, &mut asking).await? {
-            Stand::Closed(_) => card.notice(Notice::error(
+            Stand::Closed { .. } => card.notice(Notice::error(
                 "You need a code to sign in, and there is no way to get you one now. Set up a way before you sign out: \
                  you couldn't sign in again.",
             )),
@@ -288,6 +288,19 @@ async fn managed_card(about: &About, state: &State) -> laravel::Result<Card> {
              them to the account's address from then on, so ask them first whether they changed it."
         )));
     }
+    let mailed = matches!(
+        &stand,
+        Stand::Asked {
+            out: Out { mailed: true, .. },
+            ..
+        } | Stand::Closed { mailed: true, .. }
+    );
+    if mailed {
+        card = card.text(
+            "They set their password by a link in an email and haven't signed in since. No code is emailed to them until they \
+             have: whoever reads their mail would have both.",
+        );
+    }
     if named.is_empty() {
         let text = match &stand {
             Stand::Free { required: false } => "Off: they sign in with their password alone.",
@@ -299,7 +312,11 @@ async fn managed_card(about: &About, state: &State) -> laravel::Result<Card> {
             Stand::Asked { .. } => {
                 "They set up no way of their own. Their role must use a code, so codes are emailed to them."
             }
-            Stand::Closed(_) => {
+            Stand::Closed { mailed: true, .. } => {
+                "They set up no way of their own, and their role must use a code: they can't sign in. After a reset, codes \
+                 are emailed to them again. Make sure first that it was them who asked for the new password."
+            }
+            Stand::Closed { .. } => {
                 "They set up no way of their own. Their role must use a code and none can be sent to them now: they can't \
                  sign in."
             }
@@ -311,7 +328,7 @@ async fn managed_card(about: &About, state: &State) -> laravel::Result<Card> {
         }
         let button = match (elsewhere, state.browsers) {
             (true, _) => "Send codes to the account's address",
-            (false, 0) if state.backups_left == 0 => return Ok(card),
+            (false, 0) if state.backups_left == 0 && !mailed => return Ok(card),
             (false, 0) => "Reset two-step sign-in",
             (false, _) => "Forget them",
         };
@@ -324,6 +341,10 @@ async fn managed_card(about: &About, state: &State) -> laravel::Result<Card> {
             Some("None of their ways can be used on this site now: they sign in with a backup code.")
         }
         Stand::Asked { .. } => Some("None of their ways can be used on this site now, so codes are emailed to them."),
+        Stand::Closed { mailed: true, .. } => Some(
+            "They have no other way to get a code and no backup code: they can't sign in. A reset lets them in. Make sure first \
+             that it was them who asked for the new password.",
+        ),
         _ => Some("None of their ways can be used on this site now, and they have no backup code: they can't sign in."),
     };
     if let Some(now) = now {
@@ -684,7 +705,7 @@ async fn may_go_without(act: &Act, state: &State) -> laravel::Result<bool> {
 
             state.reached && unproved(act.about(), state).is_none() && ways.iter().any(goes_there)
         }
-        Stand::Closed(_) => false,
+        Stand::Closed { .. } => false,
     })
 }
 

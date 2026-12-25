@@ -121,6 +121,27 @@ who was given a role after it was named and never signed in, there is nothing to
 new address. So the page that changes addresses asks `has_passed_sign_in_step`, as above, or changes them through the
 model.
 
+### After a lost password
+
+"Lost your password?" on the admin's sign-in page mails a link that sets a new password. Whoever reads somebody's mail
+can have that link, and would read a code as well: two steps, and one thing to have. So a password that such a link set
+opens nothing by itself:
+
+- **No code by email is taken** until the person signed in another way: with their app, a phone or another address they
+  named for a channel, or a backup code. None is sent either, and the code page says why.
+- **Whoever has no other way** reads there who can help: a manager, who presses "Reset two-step sign-in" or sets a new
+  password for them on Edit User, or `otp:reset` on the server. After any of the three a code by email counts again. Edit
+  User tells the manager the same, and to make sure first that it was the person who asked for the link.
+- **"Send password reset"** on the Users screen mails the same link, so it helps with the password and not with the code.
+- **It ends** with the first sign-in that passes, and from then on codes by email are what they were.
+- **Whoever needs no code** signs in with the new password alone, as with the old one.
+
+It is the same after a page of the application's own that sets passwords with the framework's `Passwords`. Every browser
+is asked again after any new password, those included that weren't asked any more.
+
+On a site with one administrator whose only second step is email, a lost password therefore ends at `otp:reset` on the
+server. Backup codes, or an app beside the email, spare that.
+
 ## Settings
 
 Users → Two-step sign-in, for people who manage users and hold `manage_two_step`:
@@ -162,7 +183,8 @@ statement that reads a person's ways, so a sign-in costs one statement and not t
 ## Somebody who can't get in
 
 - **A manager** presses "Reset two-step sign-in" on Edit User, with their own password. It takes the person's ways,
-  backup codes and remembered browsers away, and tells them by email.
+  backup codes and remembered browsers away, and tells them by email. A code by email counts again after it, also
+  [after a lost password](#after-a-lost-password).
 - **On the server,** for one person: `cargo run -- otp:reset <id or email address>`. It does the same, for everybody in
   the users table, also for those the application leaves out of the admin's Users screen. When their codes go to another
   address than their account's, it changes nothing, shows both and ends with 1: whoever has their password may have typed
@@ -290,7 +312,7 @@ then the person's row in `otp_people`, then their other rows. A change to an add
 | | |
 | --- | --- |
 | Not installed | Nothing |
-| A sign-in | One statement more. One more where a role must use a code, for the person's roles |
+| A sign-in | One statement more. One more where a role must use a code, for the person's roles, and one more in each request about a code by email: whether the password came by email too |
 | A page of the admin after it | No statement. The menu's item, and All Users in front of it, which the admin adds for the first item under any: 150 bytes of page data at most |
 | Profile and Edit User | One statement, about 900 and 350 bytes of page data, and the admin's file for sections (5 kB gzipped) |
 | The script of any page | Nothing: this package has none |

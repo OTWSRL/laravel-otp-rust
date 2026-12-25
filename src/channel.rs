@@ -55,6 +55,9 @@ pub trait Channel: Send + Sync + 'static {
     /// their account: the one a code by email proved to be theirs last, and until one did the one the account
     /// has when the code is sent. [`address`](Self::address) may give that a form of its service's, which is this
     /// channel's alone: a code that comes back from there proves nothing about anybody's mail.
+    ///
+    /// A channel without a field of its own is left out while the person's password is one that a link
+    /// set which was mailed to that same address: whoever reads that mail would have both.
     fn asks_for(&self) -> Option<Field> {
         None
     }

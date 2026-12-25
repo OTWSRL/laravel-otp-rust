@@ -6,6 +6,12 @@
 //! of person where a code is required: somebody whose role needs one, who never set anything up, on
 //! a site that certainly sends no mail. Without that, naming a role would shut everybody out of a site
 //! whose mail isn't set up yet.
+//!
+//! **A lost password opens nothing by itself.** Whoever reads somebody's mail can have a link to a new
+//! password sent there, and would read the code as well: two steps, and one thing to have. So while a
+//! password is one that such a link set, no code goes to the address of the account and none that went
+//! there is taken, until the person signed in another way or somebody reset them. The admin says when
+//! that is ([`Person::password_came_by_mail`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -116,19 +122,51 @@ pub(crate) fn address(channel: &dyn AnyChannel, person: &Person, state: &State, 
     }
 }
 
+/// Which ways aren't offered to somebody now, and why.
+#[derive(Debug, Default)]
+pub(crate) struct Out {
+    /// What those are called that don't work.
+    broken: Vec<String>,
+    /// Codes to the address of the account work and aren't taken: their password came there as well.
+    pub(crate) mailed: bool,
+}
+
+impl Out {
+    /// In words for the person.
+    pub(crate) fn words(&self) -> Option<String> {
+        let broken = (!self.broken.is_empty()).then(|| format!("Not available right now: {}.", self.broken.join(", ")));
+        let mailed = self.mailed.then(|| MAILED.to_owned());
+
+        match (broken, mailed) {
+            (Some(broken), Some(mailed)) => Some(format!("{broken} {mailed}")),
+            (one, other) => one.or(other),
+        }
+    }
+}
+
+/// Why no code by email is offered to somebody who set their password by a mailed link.
+const MAILED: &str = "You set your password by a link in an email, so this time no code is sent there: it would prove \
+                      nothing more.";
+
 /// What a person set up themselves.
 pub(crate) struct Own {
     /// The ways that work now: turned on in the settings, with something to send through. An app first,
     /// then the channels, a phone before an inbox.
     pub(crate) works: Vec<Way>,
-    /// What those are called that don't.
-    out: Vec<String>,
+    out: Out,
+}
+
+/// Whether a code on `channel` would show nothing more than the person's password did: it goes to the
+/// address of their account, and so did the link that set the password. One statement, and only for
+/// such a channel.
+async fn shows_nothing_more(channel: &dyn AnyChannel, person: &Person) -> laravel::Result<bool> {
+    Ok(channel.asks_for().is_none() && person.password_came_by_mail().await?)
 }
 
 pub(crate) async fn own(person: &Person, state: &State, asking: &mut Asking) -> laravel::Result<Own> {
     let mut own = Own {
         works: Vec::new(),
-        out: Vec::new(),
+        out: Out::default(),
     };
     if state.methods.is_empty() {
         return Ok(own);
@@ -137,7 +175,7 @@ pub(crate) async fn own(person: &Person, state: &State, asking: &mut Asking) -> 
         if state.rules.allows(APP) {
             own.works.push(Way::App);
         } else {
-            own.out.push("your authenticator app".to_owned());
+            own.out.broken.push("your authenticator app".to_owned());
         }
     }
     if state.methods.iter().all(|method| method.id == APP) {
@@ -151,9 +189,13 @@ pub(crate) async fn own(person: &Person, state: &State, asking: &mut Asking) -> 
         let way = address.filter(|_| state.rules.allows(channel.id()));
         match way {
             Some(address) if asking.is_ready(&*channel).await == Ready::Yes => {
-                own.works.push(Way::Channel { channel, address });
+                if shows_nothing_more(&*channel, person).await? {
+                    own.out.mailed = true;
+                } else {
+                    own.works.push(Way::Channel { channel, address });
+                }
             }
-            _ => own.out.push(channel.label().to_owned()),
+            _ => own.out.broken.push(channel.label().to_owned()),
         }
     }
 
@@ -170,6 +212,8 @@ pub(crate) async fn must_use_a_code(person: &Person, state: &State) -> laravel::
 /// Whether a code can go to the address of somebody's account.
 enum ByEmail {
     Yes(Way),
+    /// It can, and isn't taken: their password came there as well.
+    Mailed,
     /// This site certainly sends nobody a code by email.
     NoMail,
     /// The account has no address, or had none until one was given to it that no code proved.
@@ -182,9 +226,14 @@ async fn by_email(person: &Person, state: &State, asking: &mut Asking) -> larave
         return Ok(ByEmail::NoMail);
     };
     let ready = asking.is_ready(&*channel).await;
-    let way = address(&*channel, person, state, None).map(|address| Way::Channel { channel, address });
+    let Some(address) = address(&*channel, person, state, None) else {
+        return Ok(ByEmail::of(ready, None));
+    };
+    if ready == Ready::Yes && shows_nothing_more(&*channel, person).await? {
+        return Ok(ByEmail::Mailed);
+    }
 
-    Ok(ByEmail::of(ready, way))
+    Ok(ByEmail::of(ready, Some(Way::Channel { channel, address })))
 }
 
 impl ByEmail {
@@ -208,11 +257,10 @@ pub(crate) enum Stand {
         ways: Vec<Way>,
         /// Whether the ways are of their own setting up.
         own: bool,
-        /// Which of their own ways don't work now, in words.
-        out: Option<String>,
+        out: Out,
     },
     /// They need a code and there is no way to get one. Why, and what they can do.
-    Closed(String),
+    Closed { why: String, mailed: bool },
 }
 
 /// What somebody can do whom nothing on the page helps. Whoever runs the server is named last: on a site
@@ -227,12 +275,11 @@ pub(crate) async fn stand(person: &Person, state: &State) -> laravel::Result<Sta
 /// The same with channels that were asked before.
 pub(crate) async fn stand_with(person: &Person, state: &State, asking: &mut Asking) -> laravel::Result<Stand> {
     let own = own(person, state, asking).await?;
-    let out = (!own.out.is_empty()).then(|| format!("Not available right now: {}.", own.out.join(", ")));
     if !own.works.is_empty() {
         return Ok(Stand::Asked {
             ways: own.works,
             own: true,
-            out,
+            out: own.out,
         });
     }
     let set_up = state.is_set_up();
@@ -240,8 +287,8 @@ pub(crate) async fn stand_with(person: &Person, state: &State, asking: &mut Aski
         return Ok(Stand::Free { required: false });
     }
     let by_email = by_email(person, state, asking).await?;
-    let stand = without_a_way_of_their_own(by_email, set_up, state.backups_left > 0, out);
-    if let Stand::Closed(why) = &stand {
+    let stand = without_a_way_of_their_own(by_email, set_up, state.backups_left > 0, own.out);
+    if let Stand::Closed { why, .. } = &stand {
         tracing::warn!(
             user = person.id(),
             why,
@@ -258,7 +305,9 @@ pub(crate) async fn stand_with(person: &Person, state: &State, asking: &mut Aski
 /// One answer lets them in on their password: mail that certainly isn't sent, for somebody who never
 /// set anything up. Whoever did is asked for a backup code or not let in, however certain that is, and
 /// "I can't tell" is no "no" for anybody.
-fn without_a_way_of_their_own(by_email: ByEmail, set_up: bool, has_backups: bool, out: Option<String>) -> Stand {
+fn without_a_way_of_their_own(by_email: ByEmail, set_up: bool, has_backups: bool, mut out: Out) -> Stand {
+    out.mailed |= matches!(by_email, ByEmail::Mailed);
+    let mailed = out.mailed;
     let why = match by_email {
         ByEmail::Yes(email) => {
             return Stand::Asked {
@@ -275,13 +324,22 @@ fn without_a_way_of_their_own(by_email: ByEmail, set_up: bool, has_backups: bool
                 out,
             };
         }
+        ByEmail::Mailed => {
+            // Said once.
+            out.mailed = false;
+            "You sign in with a code, and it would go where the link to your new password went: whoever reads your mail \
+             would have both, so it isn't enough this time."
+        }
         ByEmail::NoAddress => "You sign in with a code, and there is no email address known to be yours to send it to.",
         ByEmail::NoMail => "You sign in with a code, and this site has no way to get you one now.",
         ByEmail::CantTell => "You sign in with a code, and none can be sent right now. Try again later.",
     };
-    let out = out.map(|out| format!(" {out}")).unwrap_or_default();
+    let out = out.words().map(|out| format!(" {out}")).unwrap_or_default();
 
-    Stand::Closed(format!("{why}{out} {WHO_HELPS}"))
+    Stand::Closed {
+        why: format!("{why}{out} {WHO_HELPS}"),
+        mailed,
+    }
 }
 
 // ── Sending and checking ────────────────────────────────────────────────────────────────────
@@ -449,25 +507,37 @@ mod tests {
             })
         };
         for (set_up, has_backups) in [(false, false), (true, false), (true, true)] {
-            let stand = without_a_way_of_their_own(email(), set_up, has_backups, None);
+            let stand = without_a_way_of_their_own(email(), set_up, has_backups, Out::default());
             assert!(matches!(&stand, Stand::Asked { ways, own: false, .. } if ways.len() == 1));
             for (name, by_email) in [
                 ("no mail", ByEmail::NoMail),
                 ("no address", ByEmail::NoAddress),
                 ("can't tell", ByEmail::CantTell),
+                ("mailed", ByEmail::Mailed),
             ] {
-                let stand = without_a_way_of_their_own(by_email, set_up, has_backups, Some("Not now: Pager.".into()));
+                let pager = Out {
+                    broken: vec!["Pager".to_owned()],
+                    mailed: false,
+                };
+                let stand = without_a_way_of_their_own(by_email, set_up, has_backups, pager);
+                let by_mail = name == "mailed";
                 let found = match &stand {
                     Stand::Free { required } => {
                         assert!(required);
                         "let in"
                     }
                     Stand::Asked { ways, own, out } => {
-                        assert!(ways.is_empty() && !own && out.is_some());
+                        assert!(ways.is_empty() && !own && out.mailed == by_mail);
+                        assert!(out.words().is_some_and(|out| out.contains("Pager")));
                         "a backup code"
                     }
-                    Stand::Closed(why) => {
-                        for part in ["Not now: Pager.", "Ask somebody who manages users", "otp:reset"] {
+                    Stand::Closed { why, mailed } => {
+                        assert_eq!(*mailed, by_mail);
+                        for part in [
+                            "Not available right now: Pager.",
+                            "Ask somebody who manages users",
+                            "otp:reset",
+                        ] {
                             assert!(why.contains(part), "{why}");
                         }
                         "closed"

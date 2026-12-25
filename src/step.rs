@@ -14,7 +14,8 @@ impl SignInStep for TwoStep {
     }
 
     /// One statement. A second, of the person's roles, only where a role must use a code and they
-    /// have set nothing up.
+    /// have set nothing up; and one more where a code would go to the address of their account, of
+    /// whether their password came there as well.
     async fn ways(&self, person: &Person, visit: &Visit) -> laravel::Result<Ways> {
         if engine::switched_off() {
             return Ok(Ways::none());
@@ -37,7 +38,7 @@ impl SignInStep for TwoStep {
                 }
                 return Ok(Ways::none());
             }
-            Stand::Closed(why) => return Ok(Ways::closed(why)),
+            Stand::Closed { why, .. } => return Ok(Ways::closed(why)),
             Stand::Asked { ways, out, .. } => (ways, out),
         };
         let mut ways: Vec<Way> = ways.iter().map(offered).collect();
@@ -53,7 +54,7 @@ impl SignInStep for TwoStep {
         }
         let ways = Ways::of(ways).remember_for(days);
 
-        Ok(match out {
+        Ok(match out.words() {
             Some(out) => ways.say(out),
             None => ways,
         })

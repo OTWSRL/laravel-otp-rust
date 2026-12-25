@@ -81,12 +81,9 @@ async fn it_costs_one_statement_at_a_sign_in_and_none_on_a_page() -> laravel::Re
     for ((path, without), with) in PAGES.iter().zip(&pages).zip(&pages_with_it) {
         assert_eq!(without.0, with.0, "{path} runs other statements");
         // The menu's item for the settings screen under Users, and "All Users" before it, which the admin
-        // puts there for the first item under any; on Roles its capability.
+        // puts there for the first item under any.
         let more = with.1 - without.1;
-        assert!(
-            more <= if *path == "/admin/roles" { 320 } else { 150 },
-            "{path}: {more} bytes more"
-        );
+        assert!(more <= 150, "{path}: {more} bytes more");
     }
 
     Ok(())

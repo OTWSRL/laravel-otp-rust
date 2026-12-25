@@ -43,7 +43,9 @@ Three things of the application's are needed:
 - **Mail that reaches people**, for codes by email and for telling people about changes to their sign-in: a mailer in
   `MAIL_MAILER` such as `resend`, `ses` or one of the application's own. With the `log` mailer, which a new application
   starts with, a code would be in the log and nowhere else, so email isn't offered, and neither is it through a
-  `failover` that has `log` in it.
+  `failover` that has `log` in it. A package that brings the mailer answers for it (the admin's README, "The
+  application's mail"): while it has mail switched off, there is no code by email. Each mail with a code is marked
+  private there, so a log of the site's mails that keeps to the mark holds neither its subject nor its text.
 - **The queue**, for the mails about changes: they go through `QUEUE_CONNECTION`, like the application's other work.
   With `database`, that takes the framework's `jobs` tables and a worker (`cargo run -- queue:work`). Codes don't wait
   for a worker: they are sent at once. With `sync`, the mail is sent while nobody waits for it, and one that is on its way

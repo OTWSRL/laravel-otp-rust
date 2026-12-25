@@ -15,7 +15,8 @@ use laravel::prelude::Params;
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
 use laravel::time::ToSpan;
-use otwdesign_admin::{AdminUser, Field, NewUser, UserChanges, UserColumn};
+use otwdesign_admin::mail::{MailCheck, Private};
+use otwdesign_admin::{AdminUser, Field, NewUser, RegistersAdmin, UserChanges, UserColumn};
 use otwdesign_otp::{Channel, Message, RegistersOtp};
 use serde_json::{Value, json};
 use spatie_permission::{HasRoles, PermissionRegistrar};
@@ -137,6 +138,8 @@ pub struct Arrived {
     pub to: String,
     pub subject: String,
     pub text: String,
+    /// Whether it was marked for nobody else to keep.
+    pub private: bool,
 }
 
 impl Arrived {
@@ -154,10 +157,21 @@ impl Arrived {
     }
 }
 
+/// What a mailer answers when it is asked whether its mail reaches people.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Says {
+    #[default]
+    Yes,
+    No,
+    Fails,
+    Hangs,
+}
+
 #[derive(Default)]
 pub struct Outside {
     pub arrived: Vec<Arrived>,
     pub mail: Mood,
+    pub mail_says: Says,
     pub pager: Mood,
     /// What the pager says when it is asked whether it can send: yes, no, or an error.
     pub pager_ready: Option<bool>,
@@ -247,9 +261,25 @@ impl Transport for Post {
             to,
             subject: email.subject().to_owned(),
             text,
+            private: Private::marks(email),
         });
 
         Ok(SentMessage::new("post"))
+    }
+}
+
+/// What the package that brings the mailer tells the admin of it, once `mail_says` was set.
+struct Asked(World);
+
+impl MailCheck for Asked {
+    async fn reaches_people(&self) -> laravel::Result<bool> {
+        let says = self.0.state().mail_says;
+        match says {
+            Says::Yes => Ok(true),
+            Says::No => Ok(false),
+            Says::Fails => Err(laravel::Error::msg("the mailer's own settings can't be read")),
+            Says::Hangs => std::future::pending().await,
+        }
     }
 }
 
@@ -316,6 +346,7 @@ impl Channel for Pager {
             to: to.to_owned(),
             subject: format!("{:?}", message.purpose()),
             text: message.text(),
+            private: false,
         });
 
         Ok(())
@@ -408,6 +439,7 @@ pub fn without(world: &World) -> ApplicationBuilder {
             providers.add(otwdesign_admin::service_provider::<Account>());
         })
         .with_services(move |app| {
+            app.admin().mail_driver("post", Asked(world.clone()));
             app.mail().extend("post", move |_, _| {
                 let world = world.clone();
                 async move { Ok(Post(world)) }

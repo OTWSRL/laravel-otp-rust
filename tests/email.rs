@@ -62,7 +62,12 @@ async fn email_is_set_up_with_a_code_sent_there_and_sends_one_at_each_sign_in() 
         let hashes: Vec<String> = db::table("otp_codes").pluck("code_hash").await?;
         assert!(hashes.iter().all(|hash| hash.len() == 64));
         let there: Vec<String> = db::table("otp_codes").pluck("sent_to").await?;
-        assert!(there.iter().all(|to| to.len() == 64 && !to.contains("ada")));
+        // By its digits: one in seventy hashes has the letters "ada" by chance.
+        assert!(
+            there
+                .iter()
+                .all(|to| to.len() == 64 && to.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        );
         // Within the minute no other code goes out, and the one that was used is no code any more.
         let mut reader = Browser::new(&app);
         reader.sign_in(&ada).await;

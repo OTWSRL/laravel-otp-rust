@@ -39,8 +39,8 @@ const TABLES: [&str; 7] = [
     "otp_browsers",
 ];
 
-/// Nobody can tell what such a run left from tables of the application's own, so nothing is dropped. Where a run can be cut
-/// between two tables the migration says what to do, and done as it is printed it goes through.
+/// Nobody can tell what such a run left from tables of the application's own, so nothing is dropped. Where a run can
+/// be cut between two tables the migration says what to do, and done as it is printed it goes through.
 #[laravel::test]
 async fn a_migration_that_was_cut_short_goes_through_once_somebody_did_as_it_says() -> laravel::Result<()> {
     let world = World::default();
@@ -113,8 +113,8 @@ async fn a_migration_that_was_cut_short_goes_through_once_somebody_did_as_it_say
     own.drop(&app).await
 }
 
-/// A table of the application's own that has the name of the settings: it isn't taken for the package's, with rows or without,
-/// and is as it was. The application has it still, by another name, once somebody did as the migration says.
+/// A table of the application's own that has the name of the settings: it isn't taken for the package's, with rows or
+/// without, and is as it was. The application has it still, by another name, once somebody did as the migration says.
 #[laravel::test]
 async fn a_table_of_the_applications_own_is_not_taken_for_the_settings() -> laravel::Result<()> {
     let world = World::default();

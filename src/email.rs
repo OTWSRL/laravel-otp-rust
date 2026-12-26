@@ -173,7 +173,11 @@ pub(crate) async fn told(user: i64, to: &str, change: &Change) -> bool {
         .subject(format!("[{}] {subject}", config::site()))
         .text(text)
         .with(Line::of(NOTICES));
-    let queued = mail::to(to).queue(mailed).await;
+    let mut queued = mail::to(to).queue(mailed);
+    if let Some(queue) = config::queue() {
+        queued = queued.on_queue(queue);
+    }
+    let queued = queued.await;
     if let Err(error) = &queued {
         not_told(user, &without(&format!("{error:#}"), &[to]));
     }

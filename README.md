@@ -49,8 +49,10 @@ Three things of the application's are needed:
   with a code is marked private there, so a log of the site's mails that keeps to the mark holds neither its subject nor
   its text. It is marked awaited too: a mailer that has more mails than its server takes at once lets it go before them.
 - **The queue**, for the mails about changes: they go through `QUEUE_CONNECTION`, like the application's other work.
-  They stand in a line of their own, `otp.notices`: with a mailer that knows lines, a flood of other mails doesn't hold
-  them back.
+  They stand in a line of their own, `otp.notices`: with a mailer that knows lines, a flood of mails that are sent at once
+  doesn't hold them back. In a queue each job waits for those before it, so a flood of queued mails does. **Where a page
+  of yours queues mails for strangers, give them a queue of their own:** `OTP_QUEUE=notices`, and a worker that looks
+  there first, `cargo run -- queue:work --queue=notices,default`. Without a worker for it nobody is told anything.
   With `database`, that takes the framework's `jobs` tables and a worker (`cargo run -- queue:work`). Codes don't wait
   for a worker: they are sent at once. With `sync`, the mail is sent while nobody waits for it, and one that is on its way
   when the application stops is lost.

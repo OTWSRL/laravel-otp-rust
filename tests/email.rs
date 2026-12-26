@@ -5,6 +5,7 @@ mod common;
 use common::*;
 use laravel::config::mail::MailerConfig;
 use laravel::db::{self, col};
+use laravel::testing::MakesConsoleRequests;
 use laravel::time::ToSpan;
 use serde_json::json;
 
@@ -346,6 +347,48 @@ async fn a_change_is_told_unless_mail_certainly_reaches_nobody() -> laravel::Res
         Ok(())
     })
     .await
+}
+
+/// A page that queues mails for strangers may have thousands of them wait. With a queue of its own the word to somebody
+/// about their sign-in goes before them, and without one it waits as every job does.
+#[laravel::test]
+async fn a_change_is_told_before_all_that_waits_where_it_has_a_queue_of_its_own() -> laravel::Result<()> {
+    for (queue, is_first) in [("notices", true), ("", false)] {
+        let world = World::default();
+        let app = with(&world)
+            .with_env("QUEUE_CONNECTION", "database")
+            .with_env("OTP_QUEUE", queue)
+            .create();
+        app.scope(async || {
+            for _ in 0..3 {
+                let question = laravel::mail::Message::new()
+                    .subject("A question")
+                    .text("What does it cost?");
+                laravel::mail::to("shop@example.test").queue(question).await?;
+            }
+            let ada = account("Ada", "administrator").await?;
+            let mut browser = Browser::new(&app);
+            browser.sign_in(&ada).await;
+            sets_up_an_app(&mut browser).await;
+            for _ in 0..500 {
+                if rows("jobs").await? == 4 {
+                    break;
+                }
+                laravel::task::sleep(20.milliseconds()).await;
+            }
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+        app.command("queue:work --queue=notices,default --max-jobs=1").await;
+        let first = world.told(1).await.remove(0);
+        assert_eq!(first.to == "ada@example.test", is_first, "{queue:?}: {first:?}");
+        app.command("queue:work --queue=notices,default --stop-when-empty")
+            .await;
+        world.told(3).await;
+    }
+
+    Ok(())
 }
 
 /// Mail that has another way when the first fails may arrive, whatever its last way is: so whoever must

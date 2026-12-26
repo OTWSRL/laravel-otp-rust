@@ -5,7 +5,7 @@ use laravel::db::Transaction;
 use otwdesign_admin::begin_again;
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
-    // On MySQL and MariaDB a run that was cut short has left some of these.
+    // On MySQL and MariaDB a run that was cut short has left some of these, and this says what to do then.
     let without_a_row = [
         "otp_people",
         "otp_tries",

@@ -35,8 +35,9 @@ cargo run -- migrate          # the seven otp_ tables
 cargo run -- admin:install    # the capability manage_two_step, for administrators
 ```
 
-A `migrate` that is cut short, by a stopped deployment say, is made good by the next one. MySQL and MariaDB have some of
-the tables by then; those are made again, and never one that has somebody's rows.
+MySQL and MariaDB keep each table as it is made. So a `migrate` that was cut short there, by a stopped deployment say, has left
+some of them, and the next one says so, with what to run before it is run again. Nothing is dropped by itself: a table of that
+name may be your application's own.
 
 Three things of the application's are needed:
 

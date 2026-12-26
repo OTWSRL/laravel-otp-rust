@@ -17,8 +17,10 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     begin_again(tx, &without_a_row).await?;
 
     // One row, which is there from the start: what the settings screen saves, as JSON. It is read
-    // in the same statement as a person's ways.
-    if !tx.schema().has_table("otp_settings").await? {
+    // in the same statement as a person's ways. One that such a run left is taken as it is, and another one is the
+    // application's own.
+    if !tx.schema().has_columns("otp_settings", ["choices", "mark"]).await? {
+        begin_again(tx, &["otp_settings"]).await?;
         tx.schema()
             .create("otp_settings", |table| {
                 table.charset("utf8mb4");

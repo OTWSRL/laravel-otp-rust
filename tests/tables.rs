@@ -112,3 +112,63 @@ async fn a_migration_that_was_cut_short_goes_through_once_somebody_did_as_it_say
 
     own.drop(&app).await
 }
+
+/// A table of the application's own that has the name of the settings: it isn't taken for the package's, with rows or without,
+/// and is as it was. The application has it still, by another name, once somebody did as the migration says.
+#[laravel::test]
+async fn a_table_of_the_applications_own_is_not_taken_for_the_settings() -> laravel::Result<()> {
+    let world = World::default();
+    let own = Own::new(&world, "otp_tables_own").await?;
+    let app = Own::app(&world, &own.url);
+    app.scope(async || {
+        for rows_of_its_own in [0, 1] {
+            app.command("migrate:fresh --force").await.assert_exit_code(0);
+            forgets_tables(&["otp_settings_own"]).await.ok();
+            forgets_tables(&TABLES).await?;
+            let noted = db::table("migrations").filter(col("migration").eq("2026_12_25_000000_create_otp_tables"));
+            assert_eq!(noted.delete().await?, 1);
+            db::default_connection()?
+                .schema()
+                .create("otp_settings", |table| {
+                    table.id();
+                    table.string("key").unique();
+                })
+                .await?;
+            for _ in 0..rows_of_its_own {
+                db::table("otp_settings").insert(values! { key: "ours" }).await?;
+            }
+            let ran = app.command("migrate --force").await;
+            ran.assert_exit_code(1);
+            let says = ran.error_output();
+            assert!(says.contains("(otp_settings)"), "{says}");
+            let own = db::table("otp_settings").filter(col("key").eq("ours")).count().await?;
+            assert_eq!(own, rows_of_its_own, "it is as it was");
+
+            let told = says
+                .split("for itself")
+                .nth(1)
+                .expect(says)
+                .split('`')
+                .nth(1)
+                .expect(says);
+            for statement in told.split_inclusive(';') {
+                db::default_connection()?
+                    .query(AssertSqlSafe(statement.trim().to_owned()))
+                    .unprepared()
+                    .await?;
+            }
+            app.command("migrate --force").await.assert_exit_code(0);
+            assert_eq!(rows("otp_settings").await?, 1);
+            let own = db::table("otp_settings_own")
+                .filter(col("key").eq("ours"))
+                .count()
+                .await?;
+            assert_eq!(own, rows_of_its_own);
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}

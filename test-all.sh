@@ -7,12 +7,13 @@
 # SQLite, and what the crate would publish. It is the check before a push; the whole script is the
 # check before a release.
 #
-# The whole script then runs the Rust tests and the races on PostgreSQL, MySQL and MariaDB, and the
+# The whole script then runs the Rust tests and the races on PostgreSQL, MySQL and MariaDB, the
+# Rust tests on PostgreSQL 11 too, which knows less of what a migration and a change ask, and the
 # browser tests in Chromium, Firefox and WebKit.
 #
 # What it uses, and what it starts and removes:
-# - The three servers of tests/databases.yml, the Compose project `otp-tests`: PostgreSQL on 54981,
-#   MySQL on 33981 and MariaDB on 33982, on this machine's own address. They have to be running: this
+# - The servers of tests/databases.yml, the Compose project `otp-tests`: PostgreSQL on 54981 and 11
+#   on 54982, MySQL on 33981 and MariaDB on 33982, on this machine's own address. They have to be running: this
 #   script says how to start them, and never starts, stops or removes one. On them it makes and drops
 #   only its own databases: otp_tests, otp_e2e, and the copies of the first that the framework makes
 #   for tests running at once.
@@ -107,12 +108,12 @@ if ! docker info >/dev/null 2>&1; then
     echo "Docker isn't running, and the rest needs it. Start Docker and run this again." >&2
     exit 1
 fi
-for server in "postgres 5432 54981" "mysql 3306 33981" "mariadb 3306 33982"; do
+for server in "postgres 5432 54981" "postgres11 5432 54982" "mysql 3306 33981" "mariadb 3306 33982"; do
     set -- $server
     state=$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "otp-tests-$1-1" 2>/dev/null || true)
     if [ "$state" != "running healthy" ]; then
         echo "The test database otp-tests-$1-1 isn't running and healthy (it is: ${state:-not there})." >&2
-        echo "Start the three with:  docker compose -p otp-tests -f tests/databases.yml up -d --wait" >&2
+        echo "Start them with:  docker compose -p otp-tests -f tests/databases.yml up -d --wait" >&2
         echo "and remove them when you are done with:  docker compose -p otp-tests -f tests/databases.yml down --volumes" >&2
         exit 1
     fi
@@ -124,10 +125,15 @@ for server in "postgres 5432 54981" "mysql 3306 33981" "mariadb 3306 33982"; do
     fi
 done
 postgres() { docker exec otp-tests-postgres-1 psql -U postgres "$@"; }
+postgres11() { docker exec otp-tests-postgres11-1 psql -U postgres "$@"; }
 mysql() { docker exec otp-tests-mysql-1 mysql -uroot "$@"; }
 mariadb() { docker exec otp-tests-mariadb-1 mariadb -uroot "$@"; }
 # The copies of the tests' database that the framework makes, by the names it gives them.
 drop_copies() {
+    # 11 has no words for dropping a database that somebody is connected to. Nobody is, once the tests are through.
+    for copy in $(postgres11 -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'otp\_tests\_unit\_%'" 2>/dev/null); do
+        postgres11 -qc "DROP DATABASE IF EXISTS \"$copy\"" >/dev/null 2>&1 || true
+    done
     for copy in $(postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'otp\_tests\_unit\_%'" 2>/dev/null); do
         postgres -qc "DROP DATABASE IF EXISTS \"$copy\" WITH (FORCE)" >/dev/null 2>&1 || true
     done
@@ -156,6 +162,10 @@ postgres|postgres://postgres@127.0.0.1:54981
 mysql|mysql://root@127.0.0.1:33981
 mariadb|mariadb://root@127.0.0.1:33982
 LIST
+
+step "Rust tests on PostgreSQL 11"
+postgres11 -qc "DROP DATABASE IF EXISTS otp_tests" -c "CREATE DATABASE otp_tests"
+OTP_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54982/otp_tests cargo test --locked
 
 step "Browser tests in Chromium, Firefox and WebKit"
 npm ci --no-audit --no-fund

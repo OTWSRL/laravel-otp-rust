@@ -5,7 +5,6 @@ mod common;
 use common::*;
 use laravel::db::{self, AssertSqlSafe, col, values};
 use laravel::testing::prelude::*;
-use serde_json::json;
 
 async fn forgets_tables(tables: &[&str]) -> laravel::Result<()> {
     for table in tables {
@@ -15,9 +14,11 @@ async fn forgets_tables(tables: &[&str]) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Does what stands between backquotes in `says` and begins with DROP, each statement as it is printed.
-async fn does_as_told(says: &str) -> laravel::Result<()> {
-    let told = says.split('`').find(|told| told.starts_with("DROP"));
+/// Does what stands between backquotes in `says` and begins with one of `words`, each statement as it is printed.
+async fn does_as_told(says: &str, words: &[&str]) -> laravel::Result<()> {
+    let told = says
+        .split('`')
+        .find(|told| words.iter().any(|word| told.starts_with(word)));
     for statement in told.expect(says).split_inclusive(';') {
         db::default_connection()?
             .query(AssertSqlSafe(statement.trim().to_owned()))
@@ -63,8 +64,11 @@ async fn a_migration_that_was_cut_short_goes_through_once_somebody_did_as_it_say
         };
         for made in 0..=TABLES.len() {
             assert_eq!(forgets(made).await?, 1);
-            // The settings are taken as they are.
-            let left = &TABLES[1.min(made)..made];
+            // The row of the settings is written once all of them are made.
+            if made > 0 {
+                db::table("otp_settings").delete().await?;
+            }
+            let left = &TABLES[..made];
             if !left.is_empty() {
                 let says = migrates(1).await;
                 for table in left {
@@ -72,7 +76,7 @@ async fn a_migration_that_was_cut_short_goes_through_once_somebody_did_as_it_say
                 }
                 assert_eq!(says.contains("cut short"), keeps_each_table, "{says}");
                 if keeps_each_table {
-                    does_as_told(&says).await?;
+                    does_as_told(&says, &["DROP"]).await?;
                 } else {
                     forgets_tables(left).await?;
                 }
@@ -86,16 +90,18 @@ async fn a_migration_that_was_cut_short_goes_through_once_somebody_did_as_it_say
                 );
             }
         }
-        // Before the row of the settings, too, and the settings that are there stay.
-        forgets(1).await?;
-        db::table("otp_settings").delete().await?;
-        migrates(0).await;
-        assert_eq!(rows("otp_settings").await?, 1);
-        settings(&json!({ "minutes": "7" })).await?;
-        forgets(1).await?;
-        migrates(0).await;
-        let kept = db::table("otp_settings").value::<String>("choices").await?;
-        assert_eq!(kept.as_deref(), Some(r#"{"minutes":"7"}"#));
+        // After that row, too: nobody can tell it from the application's own, so the table is out of the way first.
+        forgets(TABLES.len()).await?;
+        let mut tries = 0;
+        while app.command("migrate --force").await.exit_code() != 0 {
+            tries += 1;
+            assert!(tries < 3, "it goes through once somebody did as it says");
+            does_as_told(&migrates(1).await, &["DROP", "RENAME", "BEGIN", "ALTER"]).await?;
+            if !keeps_each_table {
+                forgets_tables(&TABLES[1..]).await?;
+            }
+        }
+        assert_eq!((rows("otp_settings").await?, rows("otp_settings_own").await?), (1, 1));
 
         // Nobody's rows are dropped for it.
         db::table("otp_tries")
@@ -114,7 +120,7 @@ async fn a_migration_that_was_cut_short_goes_through_once_somebody_did_as_it_say
 }
 
 /// A table of the application's own that has the name of the settings: it isn't taken for the package's, with rows or
-/// without, and is as it was. The application has it still, by another name, once somebody did as the migration says.
+/// without, not even where its columns have the same names, and is as it was. The application has it still, by another name, once somebody did as the migration says.
 #[laravel::test]
 async fn a_table_of_the_applications_own_is_not_taken_for_the_settings() -> laravel::Result<()> {
     let world = World::default();
@@ -132,6 +138,8 @@ async fn a_table_of_the_applications_own_is_not_taken_for_the_settings() -> lara
                 .create("otp_settings", |table| {
                     table.id();
                     table.string("key").unique();
+                    table.string("choices").nullable();
+                    table.string("mark").nullable();
                 })
                 .await?;
             for _ in 0..rows_of_its_own {

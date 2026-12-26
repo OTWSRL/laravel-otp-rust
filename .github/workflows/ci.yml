@@ -1,7 +1,7 @@
 # Everything here is what ./test-all.sh runs on a developer's machine: the lock file, format, lint,
 # the Rust tests and two racing copies of the example site on SQLite, PostgreSQL, MySQL and MariaDB,
 # and the browser tests in three engines. The script starts no server: the step before it starts the
-# three of tests/databases.yml with Docker, which the runner has.
+# servers of tests/databases.yml with Docker, which the runner has.
 #
 # This repository is private, so the jobs don't run on GitHub unless switched on:
 #   gh variable set CI_ON_GITHUB -R <owner>/<repo> --body true    turns them on for every push
@@ -55,7 +55,7 @@ jobs:
           workspaces: laravel-otp-rust
       - run: npm ci --no-audit --no-fund && npx playwright install --with-deps chromium firefox webkit
         working-directory: laravel-otp-rust
-      # The script asks for the three servers running and healthy, and starts none itself.
+      # The script asks for the servers running and healthy, and starts none itself.
       - run: docker compose -p otp-tests -f tests/databases.yml up -d --wait
         working-directory: laravel-otp-rust
       - run: ./test-all.sh

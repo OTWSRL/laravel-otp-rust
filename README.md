@@ -36,8 +36,8 @@ cargo run -- admin:install    # the capability manage_two_step, for administrato
 ```
 
 MySQL and MariaDB keep each table as it is made. So a `migrate` that was cut short there, by a stopped deployment say, has left
-some of them, and the next one says so, with what to run before it is run again. Nothing is dropped by itself: a table of that
-name may be your application's own.
+some of them, and the next one says so, and which to drop before it is run again. Nothing is dropped by itself: a table of that
+name may be your application's own, and needs another name then.
 
 Three things of the application's are needed:
 

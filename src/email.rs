@@ -2,12 +2,16 @@
 
 use laravel::db;
 use laravel::mail::{self, Message as Mailed};
-use otwdesign_admin::mail::{Private, Reach, check_of, reaches_people};
+use otwdesign_admin::mail::{Awaited, Line, Private, Reach, check_of, reaches_people};
 
 use crate::channel::{Channel, Message, Purpose};
 use crate::config;
 use crate::names::EMAIL;
 use crate::secrets::without;
+
+/// The line of mails in which these words stand. Whoever types wrong codes for somebody's account must not hold back the
+/// word of it by filling a form of the site that sends mail.
+pub(crate) const NOTICES: &str = "otp.notices";
 
 /// Codes by email, to the address of the account, through the application's own mail.
 pub(crate) struct Email;
@@ -36,7 +40,8 @@ impl Channel for Email {
     }
 
     /// Now, and not through the queue: whoever waits for a code has it when a worker would. The mail is
-    /// private: whatever keeps a log of the site's mails may not keep a code.
+    /// private: whatever keeps a log of the site's mails may not keep a code. And it goes before others where a
+    /// mailer has to choose: nobody has one sent who hasn't given the password.
     async fn send(&self, to: &str, message: &Message) -> laravel::Result<()> {
         let (subject, if_not_you) = match message.purpose() {
             Purpose::SignIn => (
@@ -53,7 +58,8 @@ impl Channel for Email {
         let mailed = Mailed::new()
             .subject(format!("[{}] {subject}", message.site()))
             .text(text)
-            .with(Private);
+            .with(Private)
+            .with(Awaited);
         mail::to(to).send(mailed).await?;
 
         Ok(())
@@ -165,8 +171,13 @@ pub(crate) async fn told(user: i64, to: &str, change: &Change) -> bool {
     let (subject, text) = change.words();
     let mailed = Mailed::new()
         .subject(format!("[{}] {subject}", config::site()))
-        .text(text);
-    let queued = mail::to(to).queue(mailed).await;
+        .text(text)
+        .with(Line::of(NOTICES));
+    let mut queued = mail::to(to).queue(mailed);
+    if let Some(queue) = config::queue() {
+        queued = queued.on_queue(queue);
+    }
+    let queued = queued.await;
     if let Err(error) = &queued {
         not_told(user, &without(&format!("{error:#}"), &[to]));
     }

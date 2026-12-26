@@ -73,6 +73,7 @@ impl<U: AdminUser> ServiceProvider for OtpServiceProvider<U> {
         app.otp().channel(email::Email);
         let admin = app.admin();
         admin.capability(MANAGE_TWO_STEP, "Manage two-step sign-in");
+        admin.mail_line(email::NOTICES);
         admin.sign_in_step(step::TwoStep);
         admin.section(section::TwoStep);
         admin.settings(screen::Settings::<U>::new()).under("users");

@@ -17,7 +17,7 @@ use laravel::prelude::Params;
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
 use laravel::time::ToSpan;
-use otwdesign_admin::mail::{MailCheck, Private};
+use otwdesign_admin::mail::{Awaited, Line, MailCheck, Private};
 use otwdesign_admin::{AdminUser, Field, NewUser, RegistersAdmin, UserChanges, UserColumn};
 use otwdesign_otp::{Channel, Message, RegistersOtp};
 use serde_json::{Value, json};
@@ -142,6 +142,9 @@ pub struct Arrived {
     pub text: String,
     /// Whether it was marked for nobody else to keep.
     pub private: bool,
+    pub awaited: bool,
+    /// The line of mails it stands in, by the name the program gave it.
+    pub line: Option<&'static str>,
 }
 
 impl Arrived {
@@ -255,6 +258,7 @@ struct Post(World);
 impl Transport for Post {
     async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
         let mood = self.0.state().mail;
+        let line = Line::known_of(email).await;
         let to = email.to()[0].email().to_owned();
         let text = email.text().unwrap_or_default().to_owned();
         send_in_a(mood, &format!("a mail to {to}: {text}")).await?;
@@ -264,6 +268,8 @@ impl Transport for Post {
             subject: email.subject().to_owned(),
             text,
             private: Private::marks(email),
+            awaited: Awaited::marks(email),
+            line,
         });
 
         Ok(SentMessage::new("post"))
@@ -349,6 +355,8 @@ impl Channel for Pager {
             subject: format!("{:?}", message.purpose()),
             text: message.text(),
             private: false,
+            awaited: false,
+            line: None,
         });
 
         Ok(())
@@ -380,6 +388,8 @@ impl Channel for Chat {
             subject: format!("{:?}", message.purpose()),
             text: message.text(),
             private: false,
+            awaited: false,
+            line: None,
         });
 
         Ok(())

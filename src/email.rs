@@ -2,12 +2,16 @@
 
 use laravel::db;
 use laravel::mail::{self, Message as Mailed};
-use otwdesign_admin::mail::{Awaited, Private, Reach, check_of, reaches_people};
+use otwdesign_admin::mail::{Awaited, Line, Private, Reach, check_of, reaches_people};
 
 use crate::channel::{Channel, Message, Purpose};
 use crate::config;
 use crate::names::EMAIL;
 use crate::secrets::without;
+
+/// The line of mails in which these words stand. Whoever types wrong codes for somebody's account must not hold back the
+/// word of it by filling a form of the site that sends mail.
+pub(crate) const NOTICES: &str = "otp.notices";
 
 /// Codes by email, to the address of the account, through the application's own mail.
 pub(crate) struct Email;
@@ -167,7 +171,8 @@ pub(crate) async fn told(user: i64, to: &str, change: &Change) -> bool {
     let (subject, text) = change.words();
     let mailed = Mailed::new()
         .subject(format!("[{}] {subject}", config::site()))
-        .text(text);
+        .text(text)
+        .with(Line::of(NOTICES));
     let queued = mail::to(to).queue(mailed).await;
     if let Err(error) = &queued {
         not_told(user, &without(&format!("{error:#}"), &[to]));

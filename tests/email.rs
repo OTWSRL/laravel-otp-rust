@@ -337,6 +337,11 @@ async fn a_change_is_told_unless_mail_certainly_reaches_nobody() -> laravel::Res
         let told = world.told(1).await;
         assert!(!told[0].private, "there is nothing in it that lets anybody in");
         assert!(!told[0].awaited, "and nobody waits for it");
+        assert_eq!(
+            told[0].line,
+            Some("otp.notices"),
+            "and no flood of a form's mails may hold it back"
+        );
 
         Ok(())
     })

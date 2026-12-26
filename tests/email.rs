@@ -22,7 +22,7 @@ async fn email_is_set_up_with_a_code_sent_there_and_sends_one_at_each_sign_in() 
         let sent = world.sent();
         assert_eq!((sent.len(), sent[0].to.as_str()), (1, "ada@example.test"));
         assert_eq!(sent[0].subject, "[Acme] Your code");
-        assert!(sent[0].private);
+        assert!(sent[0].private && sent[0].awaited);
         assert!(sent[0].text.contains("It works for 10 minutes."), "{}", sent[0].text);
         assert!(!card.0.to_string().contains(&sent[0].code()));
         let confirm = card.button("confirm", "email").unwrap();
@@ -49,6 +49,7 @@ async fn email_is_set_up_with_a_code_sent_there_and_sends_one_at_each_sign_in() 
         assert_eq!(sent[0].subject, "[Acme] Your sign-in code");
         assert!(sent[0].text.contains("someone else has your password"));
         assert!(sent[0].private, "no log of the site's mails may keep a code");
+        assert!(sent[0].awaited, "and no flood of other mails may hold it back");
         let page = next.page(CODE).await.to_string();
         assert!(
             page.contains("a•••@example.test") && !page.contains("ada@example.test"),
@@ -335,6 +336,7 @@ async fn a_change_is_told_unless_mail_certainly_reaches_nobody() -> laravel::Res
         browser.press_with_password("new_codes", json!({})).await;
         let told = world.told(1).await;
         assert!(!told[0].private, "there is nothing in it that lets anybody in");
+        assert!(!told[0].awaited, "and nobody waits for it");
 
         Ok(())
     })

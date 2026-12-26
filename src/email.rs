@@ -2,7 +2,7 @@
 
 use laravel::db;
 use laravel::mail::{self, Message as Mailed};
-use otwdesign_admin::mail::{Private, Reach, check_of, reaches_people};
+use otwdesign_admin::mail::{Awaited, Private, Reach, check_of, reaches_people};
 
 use crate::channel::{Channel, Message, Purpose};
 use crate::config;
@@ -36,7 +36,8 @@ impl Channel for Email {
     }
 
     /// Now, and not through the queue: whoever waits for a code has it when a worker would. The mail is
-    /// private: whatever keeps a log of the site's mails may not keep a code.
+    /// private: whatever keeps a log of the site's mails may not keep a code. And it goes before others where a
+    /// mailer has to choose: nobody has one sent who hasn't given the password.
     async fn send(&self, to: &str, message: &Message) -> laravel::Result<()> {
         let (subject, if_not_you) = match message.purpose() {
             Purpose::SignIn => (
@@ -53,7 +54,8 @@ impl Channel for Email {
         let mailed = Mailed::new()
             .subject(format!("[{}] {subject}", message.site()))
             .text(text)
-            .with(Private);
+            .with(Private)
+            .with(Awaited);
         mail::to(to).send(mailed).await?;
 
         Ok(())

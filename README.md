@@ -47,7 +47,7 @@ Three things of the application's are needed:
   [can't get in there](#somebody-who-cant-get-in). A package that brings the mailer answers for it (the admin's README, "The
   application's mail"): while it has mail switched off there is no code by email, and nobody is let in for that. Each mail
   with a code is marked private there, so a log of the site's mails that keeps to the mark holds neither its subject nor
-  its text.
+  its text. It is marked awaited too: a mailer that has more mails than its server takes at once lets it go before them.
 - **The queue**, for the mails about changes: they go through `QUEUE_CONNECTION`, like the application's other work.
   With `database`, that takes the framework's `jobs` tables and a worker (`cargo run -- queue:work`). Codes don't wait
   for a worker: they are sent at once. With `sync`, the mail is sent while nobody waits for it, and one that is on its way

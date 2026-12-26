@@ -15,7 +15,7 @@ use laravel::prelude::Params;
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
 use laravel::time::ToSpan;
-use otwdesign_admin::mail::{MailCheck, Private};
+use otwdesign_admin::mail::{Awaited, MailCheck, Private};
 use otwdesign_admin::{AdminUser, Field, NewUser, RegistersAdmin, UserChanges, UserColumn};
 use otwdesign_otp::{Channel, Message, RegistersOtp};
 use serde_json::{Value, json};
@@ -140,6 +140,7 @@ pub struct Arrived {
     pub text: String,
     /// Whether it was marked for nobody else to keep.
     pub private: bool,
+    pub awaited: bool,
 }
 
 impl Arrived {
@@ -262,6 +263,7 @@ impl Transport for Post {
             subject: email.subject().to_owned(),
             text,
             private: Private::marks(email),
+            awaited: Awaited::marks(email),
         });
 
         Ok(SentMessage::new("post"))
@@ -347,6 +349,7 @@ impl Channel for Pager {
             subject: format!("{:?}", message.purpose()),
             text: message.text(),
             private: false,
+            awaited: false,
         });
 
         Ok(())
@@ -378,6 +381,7 @@ impl Channel for Chat {
             subject: format!("{:?}", message.purpose()),
             text: message.text(),
             private: false,
+            awaited: false,
         });
 
         Ok(())

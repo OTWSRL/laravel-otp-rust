@@ -1,4 +1,4 @@
-# The three database servers the tests run on besides SQLite. `./test-all.sh` asks for all three
+# The database servers the tests run on besides SQLite. `./test-all.sh` asks for all of them
 # running and healthy, and never starts, stops or removes one itself:
 #
 #   docker compose -p otp-tests -f tests/databases.yml up -d --wait
@@ -20,6 +20,19 @@ services:
     environment:
       POSTGRES_HOST_AUTH_METHOD: trust
     ports: ["127.0.0.1:54981:5432"]
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+      interval: 1s
+      retries: 60
+
+  # The oldest version the packages are run on, which knows less than the others: what it is told in a change, and what a
+  # migration asks it, are held here.
+  postgres11:
+    image: postgres:11
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports: ["127.0.0.1:54982:5432"]
     tmpfs: [/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]

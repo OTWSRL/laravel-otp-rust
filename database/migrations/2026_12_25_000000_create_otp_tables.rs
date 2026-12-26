@@ -2,8 +2,22 @@
 //! foreign key: that table is the application's, and its name isn't known when these are made.
 
 use laravel::db::Transaction;
+use otwdesign_admin::begin_again;
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    // On MySQL and MariaDB a run that was cut short has left some of these, and this says what to do then. The row of
+    // the settings comes last: until then there is none in any of them.
+    let tables = [
+        "otp_settings",
+        "otp_people",
+        "otp_tries",
+        "otp_methods",
+        "otp_backup_codes",
+        "otp_codes",
+        "otp_browsers",
+    ];
+    begin_again(tx, &tables).await?;
+
     // One row, which is there from the start: what the settings screen saves, as JSON. It is read
     // in the same statement as a person's ways.
     tx.schema()
@@ -14,9 +28,6 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             // A random text, another one from when every remembered browser is to be asked again.
             table.string("mark").length(32).nullable();
         })
-        .await?;
-    tx.query("INSERT INTO otp_settings (id, choices) VALUES (1, '{}')")
-        .insert()
         .await?;
 
     // What there is about a person once a code was theirs, beside their ways.
@@ -122,5 +133,10 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.timestamp("expires_at");
             table.unique(["user_id", "browser_hash"]);
         })
+        .await?;
+
+    tx.query("INSERT INTO otp_settings (id, choices) VALUES (1, '{}')")
+        .insert()
         .await
+        .map(drop)
 }

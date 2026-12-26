@@ -35,6 +35,10 @@ cargo run -- migrate          # the seven otp_ tables
 cargo run -- admin:install    # the capability manage_two_step, for administrators
 ```
 
+MySQL and MariaDB keep each table as it is made. So a `migrate` that was cut short there, by a stopped deployment say, has left
+some of them, and the next one says so, with what to run before it is run again. Nothing is dropped by itself: a table of that
+name may be your application's own.
+
 Three things of the application's are needed:
 
 - **`APP_KEY`.** The secrets of authenticator apps are encrypted with it, and codes are kept as hashes made with it.
@@ -187,7 +191,8 @@ statement that reads a person's ways, so a sign-in costs one statement and not t
   address than their account's, it changes nothing, shows both and ends with 1: whoever has their password may have typed
   the one the account has now. Ask them which one is theirs, some other way than by either address. If it is the
   account's, add `--to-the-account`; if it isn't, put theirs back first. It says when the mail that tells them couldn't
-  be sent.
+  be sent. When the connection to the database breaks as the reset is to be kept, nobody may know whether it was. The
+  command then says so and ends with 1, and so does its line in the log: run it again.
 - **Nobody can:** set `OTP_DISABLED=true` in the environment and restart. Nobody is asked for a code while it is set,
   the log says so at each start, and nothing anybody set up is lost. Remove it when the settings are mended.
 
@@ -328,8 +333,8 @@ The repository is cloned beside `laravel-admin-rust`, which `Cargo.toml` names b
 ```
 
 `./test-all.sh` is the check before a release. It also runs the Rust tests and the races on PostgreSQL, MySQL and
-MariaDB, and the browser tests (`e2e/`) in Chromium, Firefox and WebKit. It needs Node, the three browsers
-(`npm ci && npx playwright install chromium firefox webkit`) and three servers, which it never starts or removes:
+MariaDB, the Rust tests on PostgreSQL 11, the oldest version the package was run on, and the browser tests (`e2e/`) in Chromium, Firefox and WebKit. It needs Node, the three browsers
+(`npm ci && npx playwright install chromium firefox webkit`) and four servers, which it never starts or removes:
 
 ```sh
 docker compose -p otp-tests -f tests/databases.yml up -d --wait

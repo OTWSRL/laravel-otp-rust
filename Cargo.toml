@@ -19,6 +19,7 @@ features = ["laravel/database-sqlite"]
 name = "otwdesign_otp"
 
 [dependencies]
+# A version that is named to the last number is the first with the fixes of its security holes.
 # Random codes, from the operating system. The reader of its randomness the framework uses.
 getrandom = "0.4"
 # The keyed hash that codes are kept as. The framework's own, at its versions, so the two add
@@ -31,14 +32,14 @@ otwdesign-laravel-admin = { version = "0.2.0", path = "../laravel-admin-rust" }
 # Makes the squares of the picture an authenticator app scans, and nothing that draws them.
 qrcode = { version = "0.15", default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 sha2 = "0.11"
 # Compares two hashes in the same time whichever they are. Already built for the admin.
 subtle = "2"
 # The codes of an authenticator app (RFC 6238), and the base32 their secret is written in. Without
 # its own random numbers, pictures and addresses.
 totp-rs = { version = "6", default-features = false, features = ["alloc"] }
-tracing = "0.1"
+tracing = "0.1.40"
 
 [dev-dependencies]
 # Every driver, so that the same tests run on each database: `OTP_TEST_DATABASE_URL` picks one.
@@ -49,8 +50,8 @@ laravel = { package = "laravel-rust", version = "0.5", default-features = false,
     "database-postgres",
     "database-mysql",
 ] }
-futures-util = "0.3"
-serde_json = "1"
+futures-util = "0.3.7"
+serde_json = "1.0.157"
 spatie-laravel-permission = "0.1.7"
 
 [lints.rust]

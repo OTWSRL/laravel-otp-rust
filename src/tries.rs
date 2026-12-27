@@ -11,9 +11,10 @@
 
 use laravel::db::{self, Condition, col, excluded, exists, values};
 use laravel::time::{Timestamp, ToSpan};
+use otwdesign_admin::Person;
 
 use crate::old;
-use crate::store::now;
+use crate::store::{about, now};
 
 pub(crate) const TABLE: &str = "otp_tries";
 
@@ -103,9 +104,23 @@ impl Tries {
         )
     }
 
-    /// Counts a wrong code, in one statement. `true` when there are now so many in a row that the
+    /// Counts a wrong code of `person`'s, in one statement. `true` when there are now so many in a row that the
     /// person should hear of it.
-    pub(crate) async fn count(&self) -> laravel::Result<bool> {
+    pub(crate) async fn count(&self, person: &Person) -> laravel::Result<bool> {
+        let counted = about(person, || {
+            let tries = self.clone();
+
+            async move { tries.is_one_more().await }
+        });
+        counted.await?;
+        if self.wrong == 0 {
+            sweep().await;
+        }
+
+        Ok(self.wrong + 1 >= FREE)
+    }
+
+    async fn is_one_more(&self) -> laravel::Result<()> {
         if self.old {
             self.row().filter(col("last_at").le(long_ago())).delete().await?;
         }
@@ -120,21 +135,18 @@ impl Tries {
                 ["user_id", "browser"],
                 values! { wrong: col(format!("{TABLE}.wrong")) + 1, last_at: excluded("last_at") },
             )
-            .await?;
-        if self.wrong == 0 {
-            sweep().await;
-        }
-
-        Ok(self.wrong + 1 >= FREE)
+            .await
+            .map(|_| ())
     }
 
-    /// Forgets them, after a right code. It costs nothing where there were none.
-    pub(crate) async fn forget(&self) -> laravel::Result<()> {
-        if self.wrong > 0 {
-            self.row().delete().await?;
+    /// Forgets them, after a right code of `person`'s. It costs nothing where there were none. They passed whatever comes
+    /// of this: wrong ones that stay in the count make the next wait come sooner.
+    pub(crate) async fn forget(&self, person: &Person) {
+        if self.wrong > 0
+            && let Err(error) = about(person, || self.row().delete()).await
+        {
+            tracing::warn!(user = self.user, %error, "Two-step sign-in: wrong codes before a right one stay counted");
         }
-
-        Ok(())
     }
 }
 

@@ -563,6 +563,14 @@ impl Own {
         with_this_package(host(world, url).with_env("APP_ENV", "staging")).create()
     }
 
+    /// And with no more than `connections` to its database.
+    #[allow(dead_code)]
+    pub fn served_with(world: &World, url: &str, connections: &str) -> Application {
+        let host = host(world, url).with_env("APP_ENV", "staging");
+
+        with_this_package(host.with_env("DB_MAX_CONNECTIONS", connections)).create()
+    }
+
     /// Takes it away, once `app` has let go of it.
     pub async fn drop(self, app: &Application) -> laravel::Result<()> {
         app.scope(async || {

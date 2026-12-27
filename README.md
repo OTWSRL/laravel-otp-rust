@@ -314,11 +314,15 @@ once the transaction is through, a second look removes what it couldn't see. Tha
 log says when it failed. Only a count of wrong codes, their key and a number, can stay for up to 30 days. (Old codes and old counts go fifty at a
 time, with the next code that is sent and the next wrong one. On MariaDB that needs 10.6: an older one keeps them, and the log
 says so each time.) However long the
-application's transaction goes on, nobody but the person it deletes or changes waits for it. A mass deletion through the query builder tells nobody, as in Laravel: run
+application's transaction goes on, nobody but the person it deletes or changes is kept waiting by it. They are told after
+three seconds to try again: until it is through nothing is written about them here, no code of theirs is judged, sent or used
+up, and in between the tries they have no connection. (Rows that only refer to their account, as an import writes them, keep
+nobody waiting.) A mass deletion through the query builder tells nobody, as in Laravel: run
 `otp:reset <id>` for those, which also works for an id that is gone.
 
-Changes hold their locks in one order: the account of the person they are about, or whatever else the admin holds for a
-change to a user, then the one row of `otp_settings`, then the person's row in `otp_people`, then their other rows. A change to an address begins at `otp_people`. A code is used by an update that only one of two requests can make.
+Changes hold their locks in one order: the account of the person they are about, which they don't wait for, or whatever else
+the admin holds for a change to a user, then the one row of `otp_settings`, then the person's row in `otp_people`, then their
+other rows. A change to an address begins at `otp_people`. A code is used by an update that only one of two requests can make.
 
 ## What it costs
 

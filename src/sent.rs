@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use laravel::db::{self, Condition, col, values};
 use laravel::time::{Timestamp, ToSpan};
-use otwdesign_admin::{Person, change_within};
+use otwdesign_admin::Person;
 
 use crate::channel::{AnyChannel, Message, Purpose};
 use crate::config;
@@ -133,52 +133,12 @@ pub(crate) async fn send(person: &Person, letter: Letter) -> laravel::Result<Res
     let sent_to = keys.hash(&["address", letter.channel.id(), &counted_as]);
     let hash = keys.hash(&letter.parts(&letter.user.to_string(), &counted_as, &code));
 
-    // One after another behind the settings' row, so that two at the same moment count each other.
-    // Nothing is sent in here: a service that takes its time would hold everybody's.
-    let (asked, person) = (letter.clone(), person.clone());
-    let issued = change_within(store::A_CHANGE_TAKES, async move {
-        let letter = asked;
-        // Deleted meanwhile: nobody would ever take the row away.
-        if !person.is_there().await? {
-            return Ok(Err(NOT_NOW));
-        }
-        let rules = store::hold().await?;
-        let now = now();
-        let hour = col("created_at").gt(now - 1.hour());
-        let mut relevant = col("user_id").eq(letter.user) | col("sent_to").eq(&sent_to);
-        if letter.purpose == Purpose::SetUp {
-            relevant |= col("purpose").eq(letter.purpose.name()) & col("channel").eq(letter.channel.id());
-        }
-        let earlier: Vec<Earlier> = db::table(TABLE)
-            .filter(hour & relevant)
-            .select(("user_id", "purpose", "channel", "sent_to", "known", "created_at"))
-            .get()
-            .await?;
-        if let Some(refusal) = refusal(&earlier, &letter, &sent_to, rules.setup_limit, now) {
-            return Ok(Err(refusal));
-        }
-        let id = db::table(TABLE)
-            .insert_get_id(
-                values! {
-                    user_id: letter.user,
-                    purpose: letter.purpose.name(),
-                    channel: letter.channel.id(),
-                    sent_to: &sent_to,
-                    code_hash: &hash,
-                    known: letter.known,
-                    expires_at: now + rules.minutes.minutes(),
-                    created_at: now,
-                },
-                "id",
-            )
-            .await?;
-
-        Ok(Ok((id, now, rules.minutes)))
-    })
-    .await?;
+    let issued = store::about(person, || issues(letter.clone(), sent_to.clone(), hash.clone())).await?;
     let (id, at, minutes) = match issued {
-        Ok(issued) => issued,
-        Err(refusal) => return Ok(Err(refusal)),
+        Some(Ok(issued)) => issued,
+        Some(Err(refusal)) => return Ok(Err(refusal)),
+        // Deleted meanwhile: nobody would ever take the row away.
+        None => return Ok(Err(NOT_NOW)),
     };
 
     let message = Message {
@@ -200,12 +160,57 @@ pub(crate) async fn send(person: &Person, letter: Letter) -> laravel::Result<Res
     );
     // It may have arrived all the same, so it stays good and is counted. They can ask again at
     // once, though: the minute's wait is for whoever got one.
-    db::table(TABLE)
-        .filter(col("id").eq(id))
-        .update(values! { created_at: at - WAIT.seconds() })
-        .await?;
+    let sent = db::table(TABLE).filter(col("id").eq(id));
+    store::about(person, || {
+        sent.clone().update(values! { created_at: at - WAIT.seconds() })
+    })
+    .await?;
 
     Ok(Err(NOT_SENT))
+}
+
+/// Writes a code down that is about to be sent, within the limits: its id, when that was, and for how many minutes it
+/// works.
+///
+/// One after another behind the settings' row, so that two at the same moment count each other. Nothing is sent in here: a
+/// service that takes its time would hold everybody's.
+async fn issues(
+    letter: Letter,
+    sent_to: String,
+    hash: String,
+) -> laravel::Result<Result<(i64, Timestamp, i64), &'static str>> {
+    let rules = store::hold().await?;
+    let now = now();
+    let hour = col("created_at").gt(now - 1.hour());
+    let mut relevant = col("user_id").eq(letter.user) | col("sent_to").eq(&sent_to);
+    if letter.purpose == Purpose::SetUp {
+        relevant |= col("purpose").eq(letter.purpose.name()) & col("channel").eq(letter.channel.id());
+    }
+    let earlier: Vec<Earlier> = db::table(TABLE)
+        .filter(hour & relevant)
+        .select(("user_id", "purpose", "channel", "sent_to", "known", "created_at"))
+        .get()
+        .await?;
+    if let Some(refusal) = refusal(&earlier, &letter, &sent_to, rules.setup_limit, now) {
+        return Ok(Err(refusal));
+    }
+    let id = db::table(TABLE)
+        .insert_get_id(
+            values! {
+                user_id: letter.user,
+                purpose: letter.purpose.name(),
+                channel: letter.channel.id(),
+                sent_to: &sent_to,
+                code_hash: &hash,
+                known: letter.known,
+                expires_at: now + rules.minutes.minutes(),
+                created_at: now,
+            },
+            "id",
+        )
+        .await?;
+
+    Ok(Ok((id, now, rules.minutes)))
 }
 
 /// Removes some of what is older than a day: nothing counts it any more. A failure costs nothing but

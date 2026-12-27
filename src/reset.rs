@@ -60,7 +60,7 @@ impl<U: AdminUser> Command for Reset<U> {
         };
         let (person, to_the_account) = (Person::of(&user).await?, self.to_the_account);
         let email = person.email().to_owned();
-        let did = made_within(store::A_CHANGE_TAKES, async move |_| {
+        let resets = async move |person: Person| {
             if !person.is_there().await? {
                 return Ok(Did::Gone);
             }
@@ -70,7 +70,8 @@ impl<U: AdminUser> Command for Reset<U> {
             }
 
             reset(id, person.email()).await.map(Did::Reset)
-        });
+        };
+        let did = store::tried(|| made_within(store::A_CHANGE_TAKES, async |_| resets(person.clone()).await));
         let was_reset = |did: &Did, kept: Option<&'static str>| {
             if let Did::Reset(was) = did
                 && was.is_something()

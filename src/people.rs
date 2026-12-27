@@ -7,6 +7,9 @@
 //! to the address the last right one went to, until the person proves another on their Profile
 //! or somebody who manages users sets one.
 
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
 use laravel::db::{self, IntoUpdates, Values, col, values};
 use laravel::event::Event;
 use laravel::model::Updated;
@@ -61,8 +64,8 @@ pub(crate) async fn ask_again(user: i64) -> laravel::Result<()> {
 /// Notes a set-up that begins, and names it. One that was begun before can't be finished any more.
 pub(crate) async fn begins(person: &Person) -> laravel::Result<String> {
     let (user, name) = (engine::key(person)?, secrets::mark()?);
-    let begun = values! { user_id: user, begun: &name };
-    if store::note(person, write(begun, ["begun"])).await?.is_none() {
+    let begun = || write(values! { user_id: user, begun: &name }, ["begun"]);
+    if store::note(person, begun).await?.is_none() {
         laravel::abort!(404);
     }
 
@@ -114,17 +117,18 @@ pub(crate) async fn may_change(user: i64) -> laravel::Result<bool> {
 /// ask at once, one is told yes.
 pub(crate) async fn is_told(person: &Person) -> laravel::Result<bool> {
     let user = engine::key(person)?;
-    let told = store::note(person, async move {
-        let now = now();
-        db::table(TABLE).insert_or_ignore(values! { user_id: user }).await?;
 
-        row(user)
-            .filter(col("told_at").is_null() | col("told_at").le(now - TOLD_EVERY.hours()))
-            .update(values! { told_at: now })
-            .await
-    });
+    Ok(store::note(person, || is_time_to_tell(user)).await? == Some(true))
+}
 
-    Ok(told.await? == Some(1))
+async fn is_time_to_tell(user: i64) -> laravel::Result<bool> {
+    let now = now();
+    db::table(TABLE).insert_or_ignore(values! { user_id: user }).await?;
+    let told = row(user)
+        .filter(col("told_at").is_null() | col("told_at").le(now - TOLD_EVERY.hours()))
+        .update(values! { told_at: now });
+
+    Ok(told.await? == 1)
 }
 
 /// Where the notices about their sign-in go: to the address a code proved, when it is another than
@@ -178,60 +182,109 @@ pub(crate) async fn mark(user: i64) -> laravel::Result<String> {
 /// It is done once the rule is kept, a page of them at a time and each page in a change of its own: a rule that
 /// was refused notes nobody, and one for many people holds up nobody. From the moment it is kept a change
 /// through the model is noted as it happens ([`address_changed`]).
+///
+/// Whoever something of the application's holds at that moment may be given another address by it, so they are left for
+/// the end, and tried for a while.
 pub(crate) async fn note_addresses<U: AdminUser>(roles: Vec<String>) -> laravel::Result<()> {
-    /// How often a page is tried: the application may change the addresses of several people at once, in
-    /// another order, and the database ends one of two changes that wait for each other.
-    const TRIES: usize = 3;
+    /// How many people are read and written at a time.
+    const PAGE: usize = 500;
+    /// For how long those who are held are tried, and how long after each time.
+    const TRIED_FOR: Duration = Duration::from_secs(10);
+    const TRIED_EVERY_MS: i64 = 500;
 
     if roles.is_empty() {
         return Ok(());
     }
-    let (mut after, mut tried) = (None::<String>, 0);
+    let mut held = Vec::new();
+    let mut after = None::<String>;
     loop {
-        let (named, from) = (roles.clone(), after.clone());
-        let page = change_within(
-            store::A_CHANGE_TAKES,
-            async move { note_a_page::<U>(&named, from).await },
-        );
-        match page.await {
-            Ok(None) => return Ok(()),
-            Ok(next) => (after, tried) = (next, 0),
-            Err(error) if tried + 1 == TRIES => return Err(error),
-            Err(_) => tried += 1,
+        let page = Person::holding::<U>(&roles, after.as_deref(), PAGE as u64).await?;
+        let is_last = page.len() < PAGE;
+        after = page.last().map(|last| last.id().to_owned());
+        held.extend(noted::<U>(page).await);
+        if is_last {
+            break;
+        }
+    }
+    let began = Instant::now();
+    while !held.is_empty() && began.elapsed() < TRIED_FOR {
+        laravel::task::sleep(TRIED_EVERY_MS.milliseconds()).await;
+        let mut still = Vec::new();
+        for some in held.chunks(PAGE) {
+            still.extend(noted::<U>(some.to_vec()).await);
+        }
+        held = still;
+    }
+    if held.is_empty() {
+        return Ok(());
+    }
+
+    Err(laravel::Error::msg(format!(
+        "Two-step sign-in: a role must use a code now, and the address of {} of its people isn't noted, because something \
+         else holds their accounts. Until they signed in with a code, or the settings are saved again, their codes go \
+         where their account says",
+        held.len()
+    )))
+}
+
+/// Notes the address of each of `people` who has none noted, and gives those who weren't to be had.
+async fn noted<U: AdminUser>(people: Vec<Person>) -> Vec<Person> {
+    let some = people.clone();
+    let notes = change_within(store::A_CHANGE_TAKES, async move { note_these::<U>(&some).await });
+    match notes.await {
+        Ok(held) => people
+            .into_iter()
+            .filter(|person| engine::key(person).is_ok_and(|user| held.contains(&user)))
+            .collect(),
+        // The database may have ended it for another's sake.
+        Err(error) => {
+            tracing::warn!(%error, "Two-step sign-in: addresses are noted again, which weren't at first");
+            people
         }
     }
 }
 
-/// The same for the people of one page, those behind the one with the key `after`. Gives the key of the last
-/// when there may be more.
-async fn note_a_page<U: AdminUser>(roles: &[String], after: Option<String>) -> laravel::Result<Option<String>> {
-    /// How many people are read and written at a time.
-    const PAGE: u64 = 500;
-
-    // Behind it nobody of the page is deleted without this being removed as well.
-    store::hold_unread().await?;
-    let page = Person::holding::<U>(roles, after.as_deref(), PAGE).await?;
-    let Some(last) = page.last() else {
-        return Ok(None);
-    };
-    let last = (page.len() as u64 == PAGE).then(|| last.id().to_owned());
-    let keys: Vec<i64> = page.iter().map(engine::key).collect::<laravel::Result<_>>()?;
-    let noted: Vec<i64> = db::table(TABLE)
-        .filter(col("user_id").is_in(keys.clone()) & col("address").is_not_null())
-        .use_write_connection()
-        .pluck("user_id")
-        .await?;
-    let new: Vec<Values> = keys
+/// The same inside the change, and by their keys. It waits for nobody whose account something else holds, and holds the
+/// accounts of the others first: none of them is deleted without this being removed as well, or is given another address.
+async fn note_these<U: AdminUser>(people: &[Person]) -> laravel::Result<Vec<i64>> {
+    let all: BTreeMap<i64, &str> = people
         .iter()
-        .zip(&page)
-        .filter(|(user, _)| !noted.contains(user))
-        .map(|(user, person)| values! { user_id: *user, address: person.email() })
-        .collect();
-    if !new.is_empty() {
-        db::table(TABLE).upsert(new, ["user_id"], ["address"]).await?;
+        .map(|person| Ok((engine::key(person)?, person.email())))
+        .collect::<laravel::Result<_>>()?;
+    let of = |users: &BTreeMap<i64, &str>| users.keys().copied().collect::<Vec<_>>();
+    let key = U::META.key.name();
+    let accounts = reset::users::<U>()?.filter(col(key).is_in(of(&all)));
+    let there: Vec<i64> = accounts.clone().shared_lock().skip_locked().pluck(key).await?;
+    let (mut there, mut held): (BTreeMap<_, _>, BTreeMap<_, _>) =
+        all.into_iter().partition(|(user, _)| there.contains(user));
+    if !held.is_empty() {
+        // Whoever is gone is left out as well.
+        let are: Vec<i64> = accounts.use_write_connection().pluck(key).await?;
+        held.retain(|user, _| are.contains(user));
     }
 
-    Ok(last)
+    let theirs = db::table(TABLE).filter(col("user_id").is_in(of(&there)));
+    let has_one = theirs
+        .clone()
+        .filter(col("address").is_not_null())
+        .use_write_connection();
+    for user in has_one.pluck::<i64>("user_id").await? {
+        there.remove(&user);
+    }
+    if !there.is_empty() {
+        let new = there
+            .iter()
+            .map(|(user, address)| values! { user_id: *user, address: *address });
+        db::table(TABLE).insert_or_ignore(new.collect::<Vec<Values>>()).await?;
+        // Those who had a row, and no address in it. A code may prove one in this moment, and that one stays.
+        let empty = theirs.filter(col("address").is_null()).use_write_connection();
+        for user in empty.pluck::<i64>("user_id").await? {
+            let empty = row(user).filter(col("address").is_null());
+            empty.update(values! { address: there.get(&user).copied() }).await?;
+        }
+    }
+
+    Ok(of(&held))
 }
 
 /// Forgets the address that was noted of somebody who signs in with their password alone, once their

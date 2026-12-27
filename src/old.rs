@@ -2,6 +2,9 @@
 
 use laravel::db::{self, AssertSqlSafe, Driver, col};
 use laravel::time::Timestamp;
+use otwdesign_admin::change_within;
+
+use crate::store::A_CHANGE_TAKES;
 
 /// How many old ones go at a time.
 const A_FEW: u64 = 50;
@@ -10,9 +13,14 @@ const A_FEW: u64 = 50;
 /// something holds is left for the next time.
 pub(crate) async fn sweep(table: &'static str, at: &'static str, until: Timestamp) -> laravel::Result<()> {
     let old = db::table(table).filter(col(at).le(until)).limit(A_FEW);
-    let ids = old.skip_locked().pluck("id").await?;
 
-    remove_those(table, ids, Some((at, until))).await
+    // In one change, so that nobody else has them before they are removed.
+    change_within(A_CHANGE_TAKES, async move {
+        let ids = old.skip_locked().pluck("id").await?;
+
+        remove_those(table, ids, Some((at, until))).await
+    })
+    .await
 }
 
 /// Removes the rows `ids` of `table`, and holds no other.

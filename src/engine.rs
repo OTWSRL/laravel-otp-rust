@@ -399,14 +399,14 @@ pub(crate) async fn send(person: &Person, way: &str, visit: &Visit) -> laravel::
 pub(crate) async fn check(person: &Person, way: &str, code: &str, visit: &Visit) -> laravel::Result<Checked> {
     let user = key(person)?;
     if way == BACKUP {
-        return Ok(backup(user, person.email().to_owned(), code.to_owned()).await?.into());
+        return Ok(backup(user, person.clone(), code.to_owned()).await?.into());
     }
     let state = store::state(user, Some(visit)).await?;
     if let Some(why) = too_many(&state.tries) {
         return Ok(Checked::Refused(why));
     }
     let right = if way == APP {
-        state.rules.allows(APP) && store::uses_app_code(user, &state, code).await?
+        state.rules.allows(APP) && store::uses_app_code(person, user, &state, code).await?
     } else {
         let Some((channel, address)) = channel(person, &state, way).await? else {
             return Ok(Checked::Refused(NOT_A_WAY.to_owned()));
@@ -420,19 +420,24 @@ pub(crate) async fn check(person: &Person, way: &str, code: &str, visit: &Visit)
             known: state.tries.is_known(),
         };
         if shows {
-            shows_the_address(person, letter, code.to_owned(), state.tries.clone()).await?
+            shows_the_address(person, &letter, code, &state.tries).await?
         } else {
-            sent::redeem(&letter, code, Some(&state.tries)).await?
+            let redeems = || {
+                let (letter, code, tries) = (letter.clone(), code.to_owned(), state.tries.clone());
+
+                async move { sent::redeem(&letter, &code, Some(&tries)).await }
+            };
+            store::about(person, redeems).await?.unwrap_or_default()
         }
     };
     if !right {
-        if state.tries.count().await? && people::is_told(person).await? {
+        if state.tries.count(person).await? && people::is_told(person).await? {
             let to = people::inbox(state.proved, person.email());
             email::tell(user, to, Change::WrongCodes).await?;
         }
         return Ok(Checked::Wrong);
     }
-    state.tries.forget().await?;
+    state.tries.forget(person).await;
 
     Ok(Checked::Right)
 }
@@ -447,15 +452,19 @@ pub(crate) fn proves_the_address(channel: &dyn AnyChannel) -> bool {
 /// The same as [`sent::redeem`], for the first code from an address, which is noted as theirs with it. Both are
 /// one change: a manager who gives them another address at this moment ends the code or finds the note, and
 /// the address before isn't theirs again.
-async fn shows_the_address(person: &Person, letter: Letter, code: String, tries: Tries) -> laravel::Result<bool> {
-    let right = store::note(person, async move {
-        people::hold(letter.user).await?;
-        let right = sent::redeem(&letter, &code, Some(&tries)).await?;
-        if right {
-            people::proved(letter.user, &letter.address).await?;
-        }
+async fn shows_the_address(person: &Person, letter: &Letter, code: &str, tries: &Tries) -> laravel::Result<bool> {
+    let right = store::note(person, || {
+        let (letter, code, tries) = (letter.clone(), code.to_owned(), tries.clone());
 
-        Ok(right)
+        async move {
+            people::hold(letter.user).await?;
+            let right = sent::redeem(&letter, &code, Some(&tries)).await?;
+            if right {
+                people::proved(letter.user, &letter.address).await?;
+            }
+
+            Ok(right)
+        }
     });
 
     Ok(right.await?.unwrap_or_default())
@@ -463,12 +472,17 @@ async fn shows_the_address(person: &Person, letter: Letter, code: String, tries:
 
 /// Uses a backup code and tells its owner. It goes on when the browser hangs up: a code that was
 /// used is one its owner hears of.
-async fn backup(user: i64, email: String, code: String) -> laravel::Result<bool> {
+async fn backup(user: i64, person: Person, code: String) -> laravel::Result<bool> {
     laravel::task::spawn(async move {
-        let Some(left) = store::uses_backup_code(user, &code).await? else {
+        let uses = || {
+            let code = code.clone();
+
+            async move { store::uses_backup_code(user, &code).await }
+        };
+        let Some(left) = store::about(&person, uses).await?.flatten() else {
             return Ok(false);
         };
-        let to = people::notices_go_to(user, &email).await?;
+        let to = people::notices_go_to(user, person.email()).await?;
         email::tell(user, to, Change::BackupUsed(left)).await?;
 
         Ok(true)

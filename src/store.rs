@@ -4,9 +4,11 @@
 //! this package. It comes after whatever the admin holds for a change, and in front of every other
 //! row here, so no two changes wait for each other in a circle.
 
+use std::time::{Duration, Instant};
+
 use laravel::db::{self, Builder, col, exists, values};
 use laravel::time::{Timestamp, ToSpan};
-use otwdesign_admin::{Person, Values, Visit, change_within};
+use otwdesign_admin::{Held, Person, Values, Visit, change_within};
 
 use crate::names::APP;
 use crate::old;
@@ -202,24 +204,65 @@ pub(crate) async fn hold_unread() -> laravel::Result<()> {
 /// sign-in, when a set-up begins. It holds the settings' row, which every other change here waits for.
 pub(crate) const A_CHANGE_TAKES: u16 = 5;
 
-/// Writes something about `person`, outside any change of the admin's, and gives `None` when they are gone.
-///
-/// Whoever is deleted leaves nothing here. Their account is held first, so that it is there until this is written, or
-/// is gone and nothing is; and [`forget_the_rest`] removes what was written before that. It is held in front of the
-/// settings' row: who deletes or changes somebody may take their time, and only whoever is that person waits for it.
-pub(crate) async fn note<T: Send + 'static>(
-    person: &Person,
-    written: impl Future<Output = laravel::Result<T>> + Send + 'static,
-) -> laravel::Result<Option<T>> {
-    let person = person.clone();
+/// How long something about somebody whose account is held is tried again, and how long after each time.
+const TRIED_FOR: Duration = Duration::from_secs(3);
+const TRIED_EVERY_MS: i64 = 100;
 
-    change_within(A_CHANGE_TAKES, async move {
-        if !person.is_there().await? {
-            return Ok(None);
+/// Does `change`, and does it again for a while when it found somebody's account held ([`Held`]). It holds nothing
+/// between the times, no connection either.
+pub(crate) async fn tried<T, F: Future<Output = laravel::Result<T>>>(change: impl Fn() -> F) -> laravel::Result<T> {
+    let began = Instant::now();
+    loop {
+        match change().await {
+            Err(error) if error.is::<Held>() && began.elapsed() < TRIED_FOR => {
+                laravel::task::sleep(TRIED_EVERY_MS.milliseconds()).await;
+            }
+            ended => return ended,
         }
-        hold_unread().await?;
+    }
+}
 
-        written.await.map(Some)
+/// Does something about `person` in a change of its own, and gives `None` when they are gone. Every statement of a
+/// sign-in that could wait for a row of theirs is made in one.
+///
+/// Whoever is deleted leaves nothing here. Their account is held first, so that it is there until this is through, or
+/// is gone and nothing is written; and [`forget_the_rest`] removes what was written before that.
+///
+/// What the application does to somebody may take its time, and holds their account meanwhile, and in it whatever there
+/// is about them here. So the account isn't waited for: whoever waits has a connection, and one person in a few tabs would
+/// have all of them.
+pub(crate) async fn about<T: Send + 'static, F>(person: &Person, done: impl Fn() -> F) -> laravel::Result<Option<T>>
+where
+    F: Future<Output = laravel::Result<T>> + Send + 'static,
+{
+    tried(|| {
+        let (person, done) = (person.clone(), done());
+
+        change_within(A_CHANGE_TAKES, async move {
+            if !person.is_there().await? {
+                return Ok(None);
+            }
+
+            done.await.map(Some)
+        })
+    })
+    .await
+}
+
+/// The same behind the settings' row, for what is written about `person`. The account comes first: everybody who is sent a
+/// code waits for that row, so nobody has it who may have to wait for somebody's account.
+pub(crate) async fn note<T: Send + 'static, F>(person: &Person, written: impl Fn() -> F) -> laravel::Result<Option<T>>
+where
+    F: Future<Output = laravel::Result<T>> + Send + 'static,
+{
+    about(person, || {
+        let written = written();
+
+        async move {
+            hold_unread().await?;
+
+            written.await
+        }
     })
     .await
 }
@@ -467,7 +510,7 @@ fn theirs(table: &str, user: i64) -> Builder {
 
 /// Whether `code` is one the person's app shows now, and used for the first time: each step of
 /// thirty seconds is good once, and none before it any more.
-pub(crate) async fn uses_app_code(user: i64, state: &State, code: &str) -> laravel::Result<bool> {
+pub(crate) async fn uses_app_code(person: &Person, user: i64, state: &State, code: &str) -> laravel::Result<bool> {
     let Some(secret) = state.has(APP).and_then(|method| method.secret.as_deref()) else {
         return Ok(false);
     };
@@ -481,13 +524,12 @@ pub(crate) async fn uses_app_code(user: i64, state: &State, code: &str) -> larav
         return Ok(false);
     };
     // Of two requests with one code, one finds the row as it was.
-    let used = theirs(METHODS, user)
+    let unused = theirs(METHODS, user)
         .filter(col("method").eq(APP) & (col("last_step").is_null() | col("last_step").lt(step)))
-        .filter(state.tries.still())
-        .update(values! { last_step: step })
-        .await?;
+        .filter(state.tries.still());
+    let used = about(person, || unused.clone().update(values! { last_step: step })).await?;
 
-    Ok(used == 1)
+    Ok(used == Some(1))
 }
 
 // ── Backup codes ────────────────────────────────────────────────────────────────────────────
@@ -532,7 +574,7 @@ pub(crate) async fn new_backup_codes(user: i64) -> laravel::Result<NewCodes> {
     backup_codes(user).await.map(NewCodes::Made)
 }
 
-/// Uses up a backup code, and says how many are left. `None` when it is none of theirs.
+/// Uses up a backup code, and says how many are left. `None` when it is none of theirs. Inside [`about`].
 pub(crate) async fn uses_backup_code(user: i64, typed: &str) -> laravel::Result<Option<usize>> {
     let Some(code) = secrets::plain_backup_code(typed) else {
         return Ok(None);
@@ -569,31 +611,29 @@ pub(crate) async fn uses_backup_code(user: i64, typed: &str) -> laravel::Result<
 /// Doesn't ask this browser for `days`, or for as long as the settings allow by now. Nothing is kept
 /// for somebody who was deleted meanwhile: nobody would ever take it away.
 pub(crate) async fn remember(person: &Person, user: i64, browser: &str, days: u16) -> laravel::Result<()> {
-    let (person, browser) = (person.clone(), browser.to_owned());
+    about(person, || remembers(user, browser.to_owned(), days))
+        .await
+        .map(|_| ())
+}
 
-    change_within(A_CHANGE_TAKES, async move {
-        if !person.is_there().await? {
-            return Ok(());
-        }
-        let days = days.min(hold().await?.remember_days);
-        let now = now();
-        theirs(BROWSERS, user)
-            .filter(col("expires_at").le(now) | col("browser_hash").eq(browser.as_str()))
-            .delete()
+async fn remembers(user: i64, browser: String, days: u16) -> laravel::Result<()> {
+    let days = days.min(hold().await?.remember_days);
+    let now = now();
+    theirs(BROWSERS, user)
+        .filter(col("expires_at").le(now) | col("browser_hash").eq(browser.as_str()))
+        .delete()
+        .await?;
+    if days > 0 {
+        db::table(BROWSERS)
+            .insert(values! {
+                user_id: user,
+                browser_hash: browser,
+                expires_at: now + (i64::from(days) * 24).hours(),
+            })
             .await?;
-        if days > 0 {
-            db::table(BROWSERS)
-                .insert(values! {
-                    user_id: user,
-                    browser_hash: browser,
-                    expires_at: now + (i64::from(days) * 24).hours(),
-                })
-                .await?;
-        }
+    }
 
-        Ok(())
-    })
-    .await
+    Ok(())
 }
 
 /// Every browser is asked again, one that stays signed in with "Remember Me" among them.

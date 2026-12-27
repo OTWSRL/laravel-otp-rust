@@ -499,3 +499,298 @@ async fn nobody_is_noted_who_is_deleted_as_a_role_is_named() -> laravel::Result<
 
     own.drop(&app).await
 }
+
+/// The same for what is pressed on the card of the Profile screen, "Cancel" and the code that ends a set-up, and for a
+/// sign-in that asks for no code and clears what was noted of them.
+#[laravel::test]
+async fn whoever_is_held_and_presses_a_button_takes_nobodys_connection() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_buttons").await?;
+    let app = Own::served_with(&world, &own.url, "5");
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        let (gus, hal) = (account("Gus", "editor").await?, account("Hal", "editor").await?);
+        let eli = account("Eli", "editor").await?;
+        let mut hals = Browser::new(&app);
+        hals.sign_in(&hal).await;
+        sets_up_email(&mut hals, &world).await;
+        // From a time when a role of his had to use a code.
+        let noted = db::values! { user_id: eli.id, address: "eli@before.test" };
+        db::table("otp_people").insert(noted).await?;
+        let mut tabs = Vec::new();
+        for _ in 0..6 {
+            let mut tab = Browser::new(&app);
+            tab.sign_in(&gus).await.assert_redirect_to("/admin");
+            tabs.push(tab);
+        }
+        world.sent();
+        let card = tabs[0].press("start", json!({ "way": "email" })).await.card();
+        let confirms = also(&card.button("confirm", "email").unwrap(), &[("code", &world.code())]);
+        app.travel(2.minutes());
+
+        let mut goes_on = db::begin().await?;
+        let goes = [gus.clone(), eli.clone()];
+        goes_on
+            .scope(async |_| {
+                for one in goes {
+                    one.delete().await?;
+                }
+
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+        let pressed = tabs.iter_mut().enumerate().map(|(number, tab)| {
+            let confirms = confirms.clone();
+
+            async move {
+                match number % 2 {
+                    0 => tab.press("confirm", confirms).await.status,
+                    _ => tab.press("back", json!({})).await.status,
+                }
+            }
+        });
+        let signs_in = async {
+            let began = Instant::now();
+            let mut browser = Browser::new(&app);
+            browser.sign_in(&eli).await.assert_redirect_to("/admin");
+
+            began.elapsed()
+        };
+        let another = async {
+            let mut took = Vec::new();
+            for _ in 0..3 {
+                laravel::task::sleep(500.milliseconds()).await;
+                let began = Instant::now();
+                let mut browser = Browser::new(&app);
+                world.sent();
+                browser.sign_in(&hal).await.assert_redirect_to(CODE);
+                browser
+                    .type_code("email", &world.code())
+                    .await
+                    .assert_redirect_to("/admin");
+                took.push(began.elapsed().as_millis());
+                app.travel(2.minutes());
+            }
+            let began = Instant::now();
+            laravel::task::sleep(3.seconds()).await;
+            goes_on.rollback().await?;
+
+            Ok::<_, laravel::Error>((took, began.elapsed()))
+        };
+        let began = Instant::now();
+        let pressed = async {
+            let pressed = futures_util::future::join_all(pressed).await;
+
+            (pressed, began.elapsed())
+        };
+        let ((pressed, waited), signed_in, others) = futures_util::future::join3(pressed, signs_in, another).await;
+        let (took, _) = others?;
+        assert!(took.iter().all(|took| *took < 2_000), "somebody else waited: {took:?}");
+        assert!(waited.as_millis() < 4_500, "they are told late: {waited:?}");
+        assert!(signed_in.as_millis() < 2_000, "they wait for nothing: {signed_in:?}");
+        assert!(pressed.iter().all(|status| *status == 503), "{pressed:?}");
+
+        // Nothing was used up, and what was begun is there still.
+        let codes = tabs[0].press("confirm", confirms).await.card().codes();
+        assert_eq!(codes.len(), 10);
+        // The next sign-in clears what was noted.
+        Browser::new(&app).sign_in(&eli).await.assert_redirect_to("/admin");
+        let noted = db::table("otp_people").filter(db::col("user_id").eq(eli.id));
+        assert_eq!(noted.value::<Option<String>>("address").await?.flatten(), None);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
+/// Somebody types the right code again and again while the application has their account, as the page tells them to. None
+/// of it was looked at, so none counts: once it is through the code lets them in.
+#[laravel::test]
+async fn a_code_that_was_not_looked_at_is_no_try() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_no_try").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        let gus = account("Gus", "editor").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&gus).await;
+        let (key, backups) = sets_up_an_app(&mut browser).await;
+        app.travel(2.minutes());
+        let mut tabs = Vec::new();
+        for _ in 0..5 {
+            let mut tab = Browser::new(&app);
+            tab.sign_in(&gus).await.assert_redirect_to(CODE);
+            tabs.push(tab);
+        }
+
+        let mut goes_on = db::begin().await?;
+        let goes = gus.clone();
+        goes_on.scope(async |_| goes.delete().await).await?;
+        let right = app_shows(&key, 0);
+        // The wrong one gets the same answer: nobody learns by it which of them is right.
+        for codes in [
+            [
+                ("app", &*right),
+                ("app", "000000"),
+                ("app", &right),
+                ("backup", &backups[0]),
+                ("backup", "none"),
+            ],
+            [
+                ("app", &*right),
+                ("app", &right),
+                ("app", "111111"),
+                ("app", &right),
+                ("app", &right),
+            ],
+        ] {
+            let typed = tabs
+                .iter_mut()
+                .zip(codes)
+                .map(|(tab, (way, code))| async move { said(tab.type_code(way, code).await) });
+            let said = futures_util::future::join_all(typed).await;
+            assert!(
+                said.iter()
+                    .all(|one| *one == said[0] && one.contains("wasn't looked at")),
+                "{said:?}"
+            );
+        }
+        goes_on.rollback().await?;
+
+        assert_eq!(rows("otp_tries").await?, 0);
+        tabs[0].type_code("app", &right).await.assert_redirect_to("/admin");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
+/// A role is named while the application holds one of its people, and a manager gives that person another address, whose
+/// save waits as well. The noting comes after it: their codes go to the address the manager gave them, and not to the
+/// one that was read before.
+#[laravel::test]
+async fn an_address_a_manager_gives_as_a_role_is_named_is_where_codes_go() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_given_and_named").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let eli = account("Eli", "editor").await?;
+        let (mut names, mut gives) = (Browser::new(&app), Browser::new(&app));
+        for browser in [&mut names, &mut gives] {
+            browser.sign_in(&ada).await.assert_redirect_to("/admin");
+        }
+        let path = format!("/admin/users/{}/edit", eli.id);
+        let page = gives.page(&path).await;
+        let mut form = vec![
+            ("values[name]".to_owned(), "Eli".to_owned()),
+            ("values[email]".to_owned(), "eli@given.test".to_owned()),
+            ("values[password]".to_owned(), String::new()),
+        ];
+        let holds = page["props"]["values"]["role"].as_str().expect("the role they hold");
+        form.push(("values[role]".to_owned(), holds.to_owned()));
+
+        let mut goes_on = db::begin().await?;
+        let of = db::table("accounts").filter(db::col("id").eq(eli.id));
+        goes_on
+            .scope(async |_| of.update(db::values! { name: "Eli" }).await)
+            .await?;
+        let editor = role("editor").await?;
+        let roles = [("roles", &*editor)];
+        let named = saves(&mut names, &roles);
+        let given = async {
+            laravel::task::sleep(1.seconds()).await;
+            gives.put(&path, &form).await;
+        };
+        let lets_go = async {
+            laravel::task::sleep(3.seconds()).await;
+            goes_on.commit().await
+        };
+        let (_, (), let_go) = futures_util::future::join3(named, given, lets_go).await;
+        let_go?;
+        let eli = Account::find_or_fail(eli.id).await?;
+        assert_eq!(eli.email, "eli@given.test");
+        // The noting tries again every half second.
+        laravel::task::sleep(2.seconds()).await;
+
+        world.sent();
+        Browser::new(&app).sign_in(&eli).await.assert_redirect_to(CODE);
+        let to: Vec<String> = world.sent().into_iter().map(|sent| sent.to).collect();
+        assert_eq!(to, ["eli@given.test"]);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
+/// Somebody's address is changed, on a page that asks for no code, while the console resets them. A reset sends their codes
+/// to the address their account has, so the one that is new is what the command has to say, and not the one it read
+/// before.
+#[laravel::test]
+async fn a_reset_sees_the_address_that_is_changed_meanwhile() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_reset_meanwhile").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        settings(&json!({ "roles": role("editor").await? })).await?;
+        let eli = account("Eli", "editor").await?;
+        let id = eli.id;
+
+        let mut goes_on = db::begin().await?;
+        goes_on
+            .scope(async |_| {
+                let mut eli = eli;
+                update!(eli {
+                    email: "thief@elsewhere.test"
+                })
+                .await
+            })
+            .await?;
+        let named = format!("otp:reset {id}");
+        let resets = app.command(&named);
+        let lets_go = async {
+            laravel::task::sleep(1.seconds()).await;
+            goes_on.commit().await
+        };
+        let (reset, let_go) = futures_util::future::join(async { resets.await }, lets_go).await;
+        let_go?;
+        let said = format!("{} {}", reset.output(), reset.error_output());
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            said.contains("go to eli@example.test and not to the account's address, thief@elsewhere.test"),
+            "{said}"
+        );
+        reset.assert_exit_code(1);
+        let noted = db::table("otp_people").filter(db::col("user_id").eq(id));
+        assert_eq!(
+            noted.value::<Option<String>>("address").await?.flatten().as_deref(),
+            Some("eli@example.test")
+        );
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}

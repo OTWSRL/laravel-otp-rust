@@ -35,8 +35,11 @@ pub(crate) struct Reset<U: AdminUser> {
 /// What came of it.
 enum Did {
     Reset(Was),
-    /// Nothing: codes go to this address, and would go to another.
-    GoesElsewhere(String),
+    /// Nothing: codes go to one address, and would go to `email`, the account's.
+    GoesElsewhere {
+        goes: String,
+        email: String,
+    },
     /// They were deleted meanwhile.
     Gone,
 }
@@ -59,17 +62,23 @@ impl<U: AdminUser> Command for Reset<U> {
             return left_behind(id, console).await;
         };
         let (person, to_the_account) = (Person::of(&user).await?, self.to_the_account);
-        let email = person.email().to_owned();
         let resets = async move |person: Person| {
             if !person.is_there().await? {
                 return Ok(Did::Gone);
             }
             store::hold_unread().await?;
-            if !to_the_account && let Some(goes) = goes_elsewhere(id, person.email()).await? {
-                return Ok(Did::GoesElsewhere(goes));
+            // As the account has it while it is held. It may have been changed since it was looked for, and it is that
+            // very change that is said here.
+            let account = users::<U>()?.filter(col(U::META.key.name()).eq(id));
+            let Some(user) = account.shared_lock().first::<U>().await? else {
+                return Ok(Did::Gone);
+            };
+            let email = user.admin_email();
+            if !to_the_account && let Some(goes) = goes_elsewhere(id, &email).await? {
+                return Ok(Did::GoesElsewhere { goes, email });
             }
 
-            reset(id, person.email()).await.map(Did::Reset)
+            reset(id, &email).await.map(Did::Reset)
         };
         let did = store::tried(|| made_within(store::A_CHANGE_TAKES, async |_| resets(person.clone()).await));
         let was_reset = |did: &Did, kept: Option<&'static str>| {
@@ -88,7 +97,7 @@ impl<U: AdminUser> Command for Reset<U> {
         };
         let was = match did {
             Did::Reset(was) => was,
-            Did::GoesElsewhere(goes) => {
+            Did::GoesElsewhere { goes, email } => {
                 console.error(format!(
                     "Codes by email go to {} and not to the account's address, {email}: that one is new, and no code ever \
                      came back from it. A reset would send them there. Nothing was changed. Ask them which one is \

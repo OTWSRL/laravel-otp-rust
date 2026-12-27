@@ -223,7 +223,7 @@ pub(crate) async fn tried<T, F: Future<Output = laravel::Result<T>>>(change: imp
 }
 
 /// Does something about `person` in a change of its own, and gives `None` when they are gone. Every statement of a
-/// sign-in that could wait for a row of theirs is made in one.
+/// sign-in, and of the card on their Profile, that could wait for a row of theirs is made in one.
 ///
 /// Whoever is deleted leaves nothing here. Their account is held first, so that it is there until this is through, or
 /// is gone and nothing is written; and [`forget_the_rest`] removes what was written before that.
@@ -235,16 +235,22 @@ pub(crate) async fn about<T: Send + 'static, F>(person: &Person, done: impl Fn()
 where
     F: Future<Output = laravel::Result<T>> + Send + 'static,
 {
-    tried(|| {
-        let (person, done) = (person.clone(), done());
+    tried(|| about_now(person, done())).await
+}
 
-        change_within(A_CHANGE_TAKES, async move {
-            if !person.is_there().await? {
-                return Ok(None);
-            }
+/// The same, tried once.
+pub(crate) async fn about_now<T: Send + 'static>(
+    person: &Person,
+    done: impl Future<Output = laravel::Result<T>> + Send + 'static,
+) -> laravel::Result<Option<T>> {
+    let person = person.clone();
 
-            done.await.map(Some)
-        })
+    change_within(A_CHANGE_TAKES, async move {
+        if !person.is_there().await? {
+            return Ok(None);
+        }
+
+        done.await.map(Some)
     })
     .await
 }

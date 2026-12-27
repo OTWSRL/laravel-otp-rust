@@ -7,14 +7,14 @@
 //! to the address the last right one went to, until the person proves another on their Profile
 //! or somebody who manages users sets one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use laravel::db::{self, IntoUpdates, Values, col, values};
 use laravel::event::Event;
 use laravel::model::Updated;
 use laravel::time::{Timestamp, ToSpan};
-use otwdesign_admin::{AdminUser, EmailChangedByManager, Person, change_within};
+use otwdesign_admin::{AdminUser, EmailChangedByManager, Held, Person, change_within};
 
 use crate::channel::Channel;
 use crate::email::{self, Change, Email};
@@ -114,11 +114,13 @@ pub(crate) async fn may_change(user: i64) -> laravel::Result<bool> {
 }
 
 /// Whether it is time to tell them of wrong codes, asked once a day at most: of two requests that
-/// ask at once, one is told yes.
+/// ask at once, one is told yes. While something else holds their account it isn't, and the next wrong one asks again.
 pub(crate) async fn is_told(person: &Person) -> laravel::Result<bool> {
     let user = engine::key(person)?;
-
-    Ok(store::note(person, || is_time_to_tell(user)).await? == Some(true))
+    match store::note(person, || is_time_to_tell(user)).await {
+        Err(error) if error.is::<Held>() => Ok(false),
+        told => Ok(told? == Some(true)),
+    }
 }
 
 async fn is_time_to_tell(user: i64) -> laravel::Result<bool> {
@@ -247,28 +249,30 @@ async fn noted<U: AdminUser>(people: Vec<Person>) -> Vec<Person> {
 /// The same inside the change, and by their keys. It waits for nobody whose account something else holds, and holds the
 /// accounts of the others first: none of them is deleted without this being removed as well, or is given another address.
 /// MariaDB before 10.6 and MySQL before 8 can't leave one out, and wait for it.
+///
+/// The address is the one their account has while it is held. The one it had when `people` were read may have been
+/// changed since, and it is no longer theirs when somebody who manages users changed it.
 async fn note_these<U: AdminUser>(people: &[Person]) -> laravel::Result<Vec<i64>> {
-    let all: BTreeMap<i64, &str> = people
-        .iter()
-        .map(|person| Ok((engine::key(person)?, person.email())))
-        .collect::<laravel::Result<_>>()?;
-    let of = |users: &BTreeMap<i64, &str>| users.keys().copied().collect::<Vec<_>>();
+    let mut held: BTreeSet<i64> = people.iter().map(engine::key).collect::<laravel::Result<_>>()?;
     let key = U::META.key.name();
-    let accounts = reset::users::<U>()?.filter(col(key).is_in(of(&all)));
+    let accounts = reset::users::<U>()?.filter(col(key).is_in(held.iter().copied().collect::<Vec<_>>()));
     let there = accounts.clone().shared_lock();
-    let there: Vec<i64> = match there.clone().skip_locked().pluck(key).await {
-        Err(error) if old::is_unknown_to_the_server(&error) => there.pluck(key).await?,
+    let there: Vec<U> = match there.clone().skip_locked().get().await {
+        Err(error) if old::is_unknown_to_the_server(&error) => there.get().await?,
         there => there?,
     };
-    let (mut there, mut held): (BTreeMap<_, _>, BTreeMap<_, _>) =
-        all.into_iter().partition(|(user, _)| there.contains(user));
+    let mut there: BTreeMap<i64, String> = there
+        .iter()
+        .filter_map(|user| Some((user.auth_id().to_string().parse().ok()?, user.admin_email())))
+        .collect();
+    held.retain(|user| !there.contains_key(user));
     if !held.is_empty() {
         // Whoever is gone is left out as well.
         let are: Vec<i64> = accounts.use_write_connection().pluck(key).await?;
-        held.retain(|user, _| are.contains(user));
+        held.retain(|user| are.contains(user));
     }
 
-    let theirs = db::table(TABLE).filter(col("user_id").is_in(of(&there)));
+    let theirs = db::table(TABLE).filter(col("user_id").is_in(there.keys().copied().collect::<Vec<_>>()));
     let has_one = theirs
         .clone()
         .filter(col("address").is_not_null())
@@ -279,31 +283,46 @@ async fn note_these<U: AdminUser>(people: &[Person]) -> laravel::Result<Vec<i64>
     if !there.is_empty() {
         let new = there
             .iter()
-            .map(|(user, address)| values! { user_id: *user, address: *address });
+            .map(|(user, address)| values! { user_id: *user, address: address });
         db::table(TABLE).insert_or_ignore(new.collect::<Vec<Values>>()).await?;
         // Those who had a row, and no address in it. A code may prove one in this moment, and that one stays.
         let empty = theirs.filter(col("address").is_null()).use_write_connection();
         for user in empty.pluck::<i64>("user_id").await? {
             let empty = row(user).filter(col("address").is_null());
-            empty.update(values! { address: there.get(&user).copied() }).await?;
+            empty.update(values! { address: there.get(&user) }).await?;
         }
     }
 
-    Ok(of(&held))
+    Ok(held.into_iter().collect())
 }
 
 /// Forgets the address that was noted of somebody who signs in with their password alone, once their
 /// account has another: while nothing is protected, what the account says is as good. Were it kept, their
 /// codes would go to an address of long ago when a role of theirs is named.
+///
+/// It is for the next sign-in when something else holds their account: nothing of this one hangs on it.
 pub(crate) async fn needs_none(person: &Person, state: &store::State) -> laravel::Result<()> {
-    if state.proved.as_ref().is_none_or(|proved| same(proved, person.email())) {
+    if !has_an_old_one(person, state) {
         return Ok(());
     }
-    row(engine::key(person)?)
-        .update(values! { address: None::<String>, reached: false, given: false })
-        .await?;
+    match store::about_now(person, forgets_the_address(engine::key(person)?)).await {
+        Err(error) if error.is::<Held>() => Ok(()),
+        done => done.map(drop),
+    }
+}
 
-    Ok(())
+fn has_an_old_one(person: &Person, state: &store::State) -> bool {
+    state
+        .proved
+        .as_ref()
+        .is_some_and(|proved| !same(proved, person.email()))
+}
+
+async fn forgets_the_address(user: i64) -> laravel::Result<()> {
+    row(user)
+        .update(values! { address: None::<String>, reached: false, given: false })
+        .await
+        .map(drop)
 }
 
 /// Whether two addresses are one inbox.
@@ -336,7 +355,11 @@ pub(crate) async fn address_changed<U: AdminUser>(event: Event<Updated<U>>) -> l
     let state = store::state(user, None).await?;
     if !state.is_set_up() && !engine::must_use_a_code(&person, &state).await? {
         // Their password is enough, so what was noted while it wasn't is held on to no longer.
-        return needs_none(&person, &state).await;
+        return if has_an_old_one(&person, &state) {
+            forgets_the_address(user).await
+        } else {
+            Ok(())
+        };
     }
     if state.proved.is_some() {
         return Ok(());

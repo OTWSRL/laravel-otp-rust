@@ -410,7 +410,9 @@ fn begun(act: &Act, user: i64, state: &State, way: &str) -> Option<Begun> {
 
 /// "Cancel", and "I've saved them" under the backup codes: what was begun can't be finished after it.
 async fn back(act: &Act) -> laravel::Result<Answer> {
-    people::calls_off(engine::key(act.about().person())?).await?;
+    let person = act.about().person();
+    let user = engine::key(person)?;
+    store::about(person, || people::calls_off(user)).await?;
 
     Ok(Answer::default())
 }
@@ -606,7 +608,8 @@ async fn send(act: &Act) -> laravel::Result<Answer> {
 }
 
 async fn confirm(act: &Act) -> laravel::Result<Answer> {
-    let user = engine::key(act.about().person())?;
+    let person = act.about().person();
+    let user = engine::key(person)?;
     let state = store::state(user, None).await?;
     let Some(channel) = named(act, &state).await? else {
         return Ok(Answer::refused(Invalid::form(NOT_HERE)));
@@ -629,8 +632,14 @@ async fn confirm(act: &Act) -> laravel::Result<Answer> {
         purpose: Purpose::SetUp,
         known: false,
     };
-    // Outside the change, which is undone when it is refused: a wrong try stays counted.
-    if !sent::redeem(&letter, &digits(act), None).await? {
+    // In a change of its own, and not in the one that keeps the way, which is undone when it is refused: a wrong try
+    // stays counted.
+    let redeems = || {
+        let (letter, code) = (letter.clone(), digits(act));
+
+        async move { sent::redeem(&letter, &code, None).await }
+    };
+    if !store::about(person, redeems).await?.unwrap_or_default() {
         return Ok(Answer::refused(Invalid::field("code", WRONG_SENT_CODE)));
     }
     let way = Confirmed {

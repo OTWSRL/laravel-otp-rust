@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use laravel::time::ToSpan;
-use otwdesign_admin::{Checked, Person, Sending, Visit};
+use otwdesign_admin::{Checked, Held, Person, Sending, Visit};
 
 use crate::channel::{AnyChannel, Otp, Purpose};
 use crate::email::{self, Change};
@@ -34,6 +34,8 @@ const READY_TAKES: u64 = 2_000;
 const ALL_TAKE: u64 = 3_000;
 
 pub(crate) const NOT_A_WAY: &str = "That way isn't available right now. Try another.";
+const NOT_LOOKED_AT: &str =
+    "Your account is being changed right now, so the code wasn't looked at. Try again in a minute.";
 
 /// The person's key, as these tables hold it.
 ///
@@ -396,7 +398,24 @@ pub(crate) async fn send(person: &Person, way: &str, visit: &Visit) -> laravel::
 }
 
 /// Whether `code` lets `person` in by `way`. A right one is used up.
+///
+/// While something else holds their account none is looked at, right or wrong. That is said, and is no try to anybody:
+/// were it one, whoever types the right one again as the page says would be shut out for it.
 pub(crate) async fn check(person: &Person, way: &str, code: &str, visit: &Visit) -> laravel::Result<Checked> {
+    match judged(person, way, code, visit).await {
+        Err(error) if error.is::<Held>() => {
+            tracing::warn!(
+                user = person.id(),
+                "Two-step sign-in: a code wasn't looked at, because something else holds this person's account"
+            );
+
+            Ok(Checked::Refused(NOT_LOOKED_AT.to_owned()))
+        }
+        judged => judged,
+    }
+}
+
+async fn judged(person: &Person, way: &str, code: &str, visit: &Visit) -> laravel::Result<Checked> {
     let user = key(person)?;
     if way == BACKUP {
         return Ok(backup(user, person.clone(), code.to_owned()).await?.into());

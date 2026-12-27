@@ -314,7 +314,7 @@ for the limits.
 
 Old codes and old counts go fifty at a time, with the next code that is sent and the next wrong one, and one that something
 holds is left for the next time. So is somebody whose account something holds when the settings name a role of theirs: the
-others' addresses are noted, and theirs is tried again. MariaDB before 10.6 can't pass over what is held: there both wait
+others' addresses are noted, and theirs, as it is by then, a moment later. MariaDB before 10.6 can't pass over what is held: there both wait
 for it, up to five seconds at a time.
 
 Deleting a user takes their rows along, in the same transaction, when the application deletes them as a model
@@ -323,9 +323,10 @@ or not written: once the transaction is through, a second look removes what it c
 connection, and a line in the log says when it failed. Only a count of wrong codes, their key and a number, can stay for
 up to 30 days. However long the application's transaction goes on, nobody but the person it deletes or changes is kept
 waiting by it. They are told after three seconds to try again: until it is through nothing is written about them here, no
-code of theirs is judged, sent or used up, and in between the tries they have no connection. (Rows that only refer to
-their account, as an import writes them, keep nobody waiting.) A mass deletion through the query builder tells nobody, as
-in Laravel: run `otp:reset <id>` for those, which also works for an id that is gone.
+code of theirs is judged, sent or used up, and in between the tries they have no connection. What they type meanwhile, right
+or wrong, is no try: neither this package nor the admin counts it. The buttons on their Profile say the same. (Rows that
+only refer to their account, as an import writes them, keep nobody waiting.) A mass deletion through the query builder
+tells nobody, as in Laravel: run `otp:reset <id>` for those, which also works for an id that is gone.
 
 Changes hold their locks in one order: the account of the person they are about, which they don't wait for, or whatever else
 the admin holds for a change to a user, then the one row of `otp_settings`, then the person's row in `otp_people`, then their

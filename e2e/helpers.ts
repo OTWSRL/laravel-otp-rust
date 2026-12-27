@@ -19,7 +19,8 @@ export function sentTo(to: string): Sent[] {
 
     return readFileSync(OUTBOX, 'utf8')
         .split('\n')
-        .filter(Boolean)
+        // What stands behind the last newline is still being written.
+        .slice(0, -1)
         .map((line) => JSON.parse(line) as Sent)
         .filter((sent) => sent.to === to);
 }

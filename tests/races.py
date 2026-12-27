@@ -141,7 +141,9 @@ def app_code(secret, steps=0):
 
 def mailed(email):
     """The codes that were sent to `email`, the newest last."""
-    lines = [json.loads(line) for line in OUTBOX.read_text().splitlines()] if OUTBOX.exists() else []
+    # Whole lines only: what stands behind the last newline is still being written, and may end inside a letter.
+    whole = OUTBOX.read_bytes().rpartition(b"\n")[0] if OUTBOX.exists() else b""
+    lines = [json.loads(line) for line in whole.splitlines()]
 
     return [re.search(r"\b\d{6}\b", line["text"]).group(0) for line in lines
             if line["to"] == email and re.search(r"code( is|$)", line.get("subject", "") + line["text"][:12])

@@ -852,6 +852,84 @@ async fn whoever_is_held_as_a_role_is_named_keeps_no_other_change_waiting() -> l
     own.drop(&app).await
 }
 
+/// Browsers are to be remembered for a shorter time while the application deletes somebody who had one remembered. That one
+/// can't be taken away yet, so nothing is saved, and whoever does it is told at once. Others are sent codes meanwhile: the
+/// save doesn't keep the settings' row while it waits. Once the deletion is through, the save is made.
+#[laravel::test]
+async fn browsers_of_somebody_who_is_held_keep_no_sign_in_waiting() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_shorter").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        settings(&json!({ "remember_days": "30" })).await?;
+        let (ada, ben, hal) = (
+            account("Ada", "administrator").await?,
+            account("Ben", "editor").await?,
+            account("Hal", "editor").await?,
+        );
+        let mut manager = Browser::new(&app);
+        manager.sign_in(&ada).await.assert_redirect_to("/admin");
+        let mut hals = Browser::new(&app);
+        hals.sign_in(&hal).await;
+        sets_up_email(&mut hals, &world).await;
+        let later = laravel::now().timestamp() + (20 * 24).hours();
+        for (who, browser) in [(&ben, "a"), (&hal, "b")] {
+            db::table("otp_browsers")
+                .insert(db::values! { user_id: who.id, browser_hash: browser.repeat(64), expires_at: later })
+                .await?;
+        }
+
+        let mut goes_on = db::begin().await?;
+        let goes = ben.clone();
+        goes_on.scope(async |_| goes.delete().await).await?;
+        app.travel(61.seconds());
+        world.sent();
+        let began = Instant::now();
+        let shorter = async {
+            let refused = saves(&mut manager, &[("remember_days", "7")]).await;
+            refused.assert_redirect_to(SETTINGS);
+            let took = began.elapsed();
+            manager
+                .get(SETTINGS)
+                .await
+                .assert_see("Nothing was saved: something else is changing somebody who has a remembered browser");
+
+            took
+        };
+        let sent = async {
+            laravel::task::sleep(100.milliseconds()).await;
+            let began = Instant::now();
+            Browser::new(&app).sign_in(&hal).await.assert_redirect_to(CODE);
+            assert_eq!(world.code().len(), 6);
+
+            began.elapsed()
+        };
+        let (saved, sent) = futures_util::future::join(shorter, sent).await;
+        assert!(
+            saved.as_millis() < 2_000 && sent.as_millis() < 2_000,
+            "the settings took {saved:?}, a code {sent:?}"
+        );
+        assert_eq!(stored().await?["remember_days"], "30");
+        assert_eq!(rows("otp_browsers").await?, 2);
+
+        goes_on.rollback().await?;
+        saves(&mut manager, &[("remember_days", "7")])
+            .await
+            .assert_redirect_to(SETTINGS);
+        assert_eq!(stored().await?["remember_days"], "7");
+        assert_eq!(rows("otp_browsers").await?, 0);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
 /// Somebody is deleted in a transaction that goes on, who was sent codes and typed wrong ones long ago. Whoever is sent a
 /// code or types a wrong one next clears a few of the old ones away, and waits for none of these.
 #[laravel::test]

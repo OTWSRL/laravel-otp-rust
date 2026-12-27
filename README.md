@@ -163,6 +163,9 @@ Users → Two-step sign-in, for people who manage users and hold `manage_two_ste
 | Remember a browser | Never, or for 7, 30 or 90 days. Never at first. Fewer days than before ask every browser again, those with "Remember Me" too |
 | Codes an hour for setting a way up | 100 at first, for each channel, all people together. From half of them on, only people who had none this hour are sent one |
 
+While something else is changing or deleting somebody who has a remembered browser, such as an import of the application's in
+one long transaction, fewer days aren't saved: the page says so at once, and to try it again. Nobody's sign-in waits for it.
+
 Each save asks for the password of whoever saves: these settings decide how everybody signs in. The log names who
 changed which ways may be used and which roles must use a code.
 

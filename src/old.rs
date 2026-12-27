@@ -35,16 +35,22 @@ pub(crate) fn is_unknown_to_the_server(error: &laravel::Error) -> bool {
     is_errno(error, 1064)
 }
 
-/// Whether MariaDB says that a row isn't to be had without waiting. The transaction goes on after it.
+/// Whether the server says that a row isn't to be had without waiting. On MySQL and MariaDB the transaction goes on after
+/// it, and on PostgreSQL it can only be given up.
 pub(crate) fn is_held(error: &laravel::Error) -> bool {
     is_errno(error, 1205)
+        || is_errno(error, 3572)
+        || server_said(error).is_some_and(|it| it.code.as_deref() == Some("55P03"))
 }
 
 fn is_errno(error: &laravel::Error, number: u16) -> bool {
+    server_said(error).is_some_and(|it| it.mysql_errno == Some(number))
+}
+
+fn server_said(error: &laravel::Error) -> Option<&db::ServerError> {
     error
         .downcast_ref::<db::DatabaseError>()
         .and_then(db::DatabaseError::as_server_error)
-        .is_some_and(|server| server.mysql_errno == Some(number))
 }
 
 /// Removes the rows `ids` of `table`, and holds no other.

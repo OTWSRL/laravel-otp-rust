@@ -745,6 +745,13 @@ impl<'a> Browser<'a> {
     }
 }
 
+/// The settings as they are stored.
+pub async fn stored() -> laravel::Result<Value> {
+    let choices: String = db::table("otp_settings").value("choices").await?.expect("the settings");
+
+    Ok(serde_json::from_str(&choices)?)
+}
+
 /// Saves the settings screen, as it stands but for `changes`, with the password typed for it.
 pub async fn saves<'b>(browser: &'b mut Browser<'_>, changes: &[(&str, &str)]) -> &'b TestResponse {
     saves_with(browser, changes, PASSWORD).await

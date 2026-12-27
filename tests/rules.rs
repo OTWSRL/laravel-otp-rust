@@ -6,14 +6,8 @@ mod common;
 use common::*;
 use laravel::db::{self, col};
 use laravel::time::ToSpan;
-use serde_json::{Value, json};
+use serde_json::json;
 use spatie_permission::HasRoles;
-
-async fn stored() -> laravel::Result<Value> {
-    let choices: String = db::table("otp_settings").value("choices").await?.expect("the settings");
-
-    Ok(serde_json::from_str(&choices)?)
-}
 
 #[laravel::test]
 async fn the_screen_offers_the_defaults_and_keeps_what_is_chosen() -> laravel::Result<()> {

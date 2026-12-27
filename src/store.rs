@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use laravel::db::{self, Builder, col, exists, values};
 use laravel::time::{Timestamp, ToSpan};
-use otwdesign_admin::{Held, Person, Values, Visit, change_within};
+use otwdesign_admin::{Held, Invalid, Person, Values, Visit, change_within};
 
 use crate::names::APP;
 use crate::old;
@@ -300,15 +300,33 @@ pub(crate) async fn save(mut values: Values) -> laravel::Result<(Option<Rules>, 
         .is_none_or(|before| rules.remember_days < before.remember_days)
     {
         settings().update(values! { mark: secrets::mark()? }).await?;
-        let latest = now() + (i64::from(rules.remember_days) * 24).hours();
-        db::table(BROWSERS)
-            .filter(col("expires_at").gt(latest))
-            .delete()
-            .await?;
+        forget_beyond(now() + (i64::from(rules.remember_days) * 24).hours()).await?;
     }
 
     Ok((before, rules))
 }
+
+/// Forgets every browser that is remembered until after `latest`. Everybody who is sent a code waits for the settings' row,
+/// which this is behind. So it waits for none that something else holds, such as a deletion of its person that goes on: the
+/// whole save is given up then. Nor is that one left out, since nothing would take it away later.
+async fn forget_beyond(latest: Timestamp) -> laravel::Result<()> {
+    let longer = db::table(BROWSERS).filter(col("expires_at").gt(latest));
+    let ids: Vec<i64> = match longer.lock_for_update().no_wait().pluck("id").await {
+        // As an error, so that what was written before it goes too. The form says it.
+        Err(error) if old::is_held(&error) => return Err(Invalid::form(IN_THE_WAY).into()),
+        ids => ids?,
+    };
+    for some in ids.chunks(REMOVED_AT_A_TIME) {
+        old::remove(BROWSERS, some.to_vec()).await?;
+    }
+
+    Ok(())
+}
+
+const IN_THE_WAY: &str = "Nothing was saved: something else is changing somebody who has a remembered browser, and isn't \
+                          through yet. Try it again in a minute.";
+/// How many rows one statement names.
+const REMOVED_AT_A_TIME: usize = 1_000;
 
 // ── Ways ────────────────────────────────────────────────────────────────────────────────────
 

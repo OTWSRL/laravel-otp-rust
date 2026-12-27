@@ -404,15 +404,10 @@ async fn a_role_is_named_while_one_of_its_people_is_changed() -> laravel::Result
                     .assert_redirect_to("/admin");
                 took.push(began.elapsed().as_millis());
             }
-            // MariaDB before 10.6 can't pass over somebody, and notes nobody until it is through.
-            let anybody = db::table("accounts").limit(1).skip_locked();
-            let passes_over = db::transaction(async move |_| anybody.pluck::<i64>("id").await)
-                .await
-                .is_ok();
             let those = db::table("otp_people").filter(db::col("user_id").eq(flo.id));
             assert_eq!(
                 those.count().await?,
-                u64::from(passes_over),
+                1,
                 "one who is held keeps the others from being noted"
             );
             goes_on.commit().await?;
@@ -787,6 +782,120 @@ async fn a_reset_sees_the_address_that_is_changed_meanwhile() -> laravel::Result
             noted.value::<Option<String>>("address").await?.flatten().as_deref(),
             Some("eli@example.test")
         );
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
+/// A role is named while the application holds one of its people for longer than that person is tried, on a site with few
+/// connections. The settings are saved at once, and others go on saving their profiles.
+#[laravel::test]
+async fn whoever_is_held_as_a_role_is_named_keeps_no_other_change_waiting() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_named_few").await?;
+    let app = Own::served_with(&world, &own.url, "5");
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        let (ada, bo) = (
+            account("Ada", "administrator").await?,
+            account("Bo", "administrator").await?,
+        );
+        let eli = account("Eli", "editor").await?;
+        let (mut names, mut saves_own) = (Browser::new(&app), Browser::new(&app));
+        names.sign_in(&ada).await.assert_redirect_to("/admin");
+        saves_own.sign_in(&bo).await.assert_redirect_to("/admin");
+
+        let mut goes_on = db::begin().await?;
+        let of = db::table("accounts").filter(db::col("id").eq(eli.id));
+        goes_on
+            .scope(async |_| of.update(db::values! { name: "Eli" }).await)
+            .await?;
+        let editor = role("editor").await?;
+        let began = Instant::now();
+        saves(&mut names, &[("roles", &editor)]).await;
+        assert!(
+            began.elapsed().as_millis() < 2_000,
+            "the settings: {:?}",
+            began.elapsed()
+        );
+        for name in ["Bo One", "Bo Two", "Bo Three"] {
+            let form = [
+                ("values[name]".to_owned(), name.to_owned()),
+                ("values[email]".to_owned(), bo.email.clone()),
+                ("values[password]".to_owned(), String::new()),
+            ];
+            let began = Instant::now();
+            saves_own.put("/admin/profile", &form).await;
+            assert!(began.elapsed().as_millis() < 2_000, "{name}: {:?}", began.elapsed());
+            assert_eq!(Account::find_or_fail(bo.id).await?.name, name);
+        }
+        goes_on.rollback().await?;
+
+        for _ in 0..30 {
+            let noted = db::table("otp_people").filter(db::col("user_id").eq(eli.id));
+            if noted.value::<Option<String>>("address").await?.flatten() == Some(eli.email.clone()) {
+                return Ok::<_, laravel::Error>(());
+            }
+            laravel::task::sleep(100.milliseconds()).await;
+        }
+
+        panic!("Eli isn't noted");
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
+/// Somebody is deleted in a transaction that goes on, who was sent codes and typed wrong ones long ago. Whoever is sent a
+/// code or types a wrong one next clears a few of the old ones away, and waits for none of these.
+#[laravel::test]
+async fn what_is_old_of_somebody_who_is_held_keeps_nobody_waiting() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_old_held").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        let (ben, cy) = (account("Ben", "editor").await?, account("Cy", "editor").await?);
+        for who in [&ben, &cy] {
+            let mut browser = Browser::new(&app);
+            browser.sign_in(who).await;
+            sets_up_email(&mut browser, &world).await;
+            Browser::new(&app).sign_in(who).await;
+            browser.sign_in(who).await;
+        }
+        app.travel(2.minutes());
+        let mut bens = Browser::new(&app);
+        bens.sign_in(&ben).await.assert_redirect_to(CODE);
+        bens.type_code("email", "000000").await;
+        app.travel((40 * 24).hours());
+
+        let mut goes_on = db::begin().await?;
+        goes_on.scope(async |_| ben.delete().await).await?;
+        let mut cys = Browser::new(&app);
+        for (sends, types) in [("sent a code", "types a wrong one"), ("again", "again")] {
+            let began = Instant::now();
+            cys.sign_in(&cy).await.assert_redirect_to(CODE);
+            assert!(began.elapsed().as_millis() < 2_000, "{sends}: {:?}", began.elapsed());
+            let began = Instant::now();
+            cys.type_code("email", "000000").await;
+            assert!(began.elapsed().as_millis() < 2_000, "{types}: {:?}", began.elapsed());
+            app.travel(2.minutes());
+        }
+        goes_on.rollback().await?;
+
+        // They go with the next code.
+        cys.sign_in(&cy).await.assert_redirect_to(CODE);
+        let old = db::table("otp_codes").filter(db::col("created_at").le(laravel::now().timestamp() - 24.hours()));
+        assert_eq!(old.count().await?, 0);
 
         Ok::<_, laravel::Error>(())
     })

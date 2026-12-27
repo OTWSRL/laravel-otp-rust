@@ -247,7 +247,8 @@ pub(crate) async fn redeem(letter: &Letter, code: &str, tries: Option<&Tries>) -
             .filter(letter.codes() & col("used_at").is_null() & col("expires_at").gt(now) & col("tries").lt(TRIES))
     };
     // There are as many as are sent in the minutes one works: a handful.
-    let sent: Vec<Good> = good().select(("id", "code_hash")).use_write_connection().get().await?;
+    let sent = good().select(("id", "code_hash")).order_by("id").use_write_connection();
+    let sent: Vec<Good> = sent.get().await?;
     if sent.is_empty() {
         return Ok(false);
     }
@@ -263,7 +264,10 @@ pub(crate) async fn redeem(letter: &Letter, code: &str, tries: Option<&Tries>) -
         }
     });
     let Some(id) = found else {
-        good().increment("tries", 1).await?;
+        // Each by its key. MySQL and MariaDB may look for them by what they were sent for, and wait for everybody's.
+        for sent in &sent {
+            good().filter(col("id").eq(sent.id)).increment("tries", 1).await?;
+        }
         return Ok(false);
     };
 

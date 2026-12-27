@@ -313,9 +313,10 @@ made with `APP_KEY`, so a copy of the database alone doesn't give a six-digit co
 for the limits.
 
 Old codes and old counts go fifty at a time, with the next code that is sent and the next wrong one, and one that something
-holds is left for the next time. So is somebody whose account something holds when the settings name a role of theirs: the
-others' addresses are noted, and theirs, as it is by then, a moment later. MariaDB before 10.6 can't pass over what is held: there both wait
-for it, up to five seconds at a time.
+holds is left for the next time. MariaDB before 10.6 can't pass over one, and leaves the other old ones for the next time
+too. When the settings name a role that must use a code, the address of each of its people is noted; of somebody whose
+account something holds then, it is noted as it is once that is through. That is tried for ten seconds, and a line in the
+log says how many are left out. None of this waits for anybody.
 
 Deleting a user takes their rows along, in the same transaction, when the application deletes them as a model
 (`delete()`, `destroy()`), as the Users screen does. What they do at that same moment is written before it and removed,

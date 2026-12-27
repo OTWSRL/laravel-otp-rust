@@ -27,6 +27,8 @@ pub(crate) const TABLE: &str = "otp_people";
 const CHANGES: i64 = 10;
 /// How often somebody is told that wrong codes are typed after their password, in hours.
 const TOLD_EVERY: i64 = 24;
+/// How many people's addresses are read and noted at a time.
+const PAGE: usize = 500;
 
 fn row(user: i64) -> db::Builder {
     db::table(TABLE).filter(col("user_id").eq(user))
@@ -186,14 +188,8 @@ pub(crate) async fn mark(user: i64) -> laravel::Result<String> {
 /// through the model is noted as it happens ([`address_changed`]).
 ///
 /// Whoever something of the application's holds at that moment may be given another address by it, so they are left for
-/// the end, and tried for a while.
+/// the end, and tried for a while ([`note_those_held`]).
 pub(crate) async fn note_addresses<U: AdminUser>(roles: Vec<String>) -> laravel::Result<()> {
-    /// How many people are read and written at a time.
-    const PAGE: usize = 500;
-    /// For how long those who are held are tried, and how long after each time.
-    const TRIED_FOR: Duration = Duration::from_secs(10);
-    const TRIED_EVERY_MS: i64 = 500;
-
     if roles.is_empty() {
         return Ok(());
     }
@@ -208,6 +204,22 @@ pub(crate) async fn note_addresses<U: AdminUser>(roles: Vec<String>) -> laravel:
             break;
         }
     }
+    if held.is_empty() {
+        return Ok(());
+    }
+    let many = held.len();
+
+    // Work of its own. What follows a save of the settings has that one's leave to hold a connection until it is
+    // through, and with few connections nobody could save their profile meanwhile.
+    laravel::task::background(note_those_held::<U>(held)).map_err(|error| error.context(not_noted(many)))
+}
+
+/// Tries those of `held` for ten seconds who weren't to be had. It has a connection for as long as it writes and none in
+/// between.
+async fn note_those_held<U: AdminUser>(mut held: Vec<Person>) -> laravel::Result<()> {
+    const TRIED_FOR: Duration = Duration::from_secs(10);
+    const TRIED_EVERY_MS: i64 = 500;
+
     let began = Instant::now();
     while !held.is_empty() && began.elapsed() < TRIED_FOR {
         laravel::task::sleep(TRIED_EVERY_MS.milliseconds()).await;
@@ -221,12 +233,15 @@ pub(crate) async fn note_addresses<U: AdminUser>(roles: Vec<String>) -> laravel:
         return Ok(());
     }
 
-    Err(laravel::Error::msg(format!(
-        "Two-step sign-in: a role must use a code now, and the address of {} of its people isn't noted, because something \
-         else holds their accounts. Until they signed in with a code, or the settings are saved again, their codes go \
-         where their account says",
-        held.len()
-    )))
+    Err(laravel::Error::msg(not_noted(held.len())))
+}
+
+fn not_noted(many: usize) -> String {
+    format!(
+        "Two-step sign-in: a role must use a code now, and the address of {many} of its people isn't noted, because \
+         something else holds their accounts. Until they signed in with a code, or the settings are saved again, their \
+         codes go where their account says"
+    )
 }
 
 /// Notes the address of each of `people` who has none noted, and gives those who weren't to be had.
@@ -248,7 +263,6 @@ async fn noted<U: AdminUser>(people: Vec<Person>) -> Vec<Person> {
 
 /// The same inside the change, and by their keys. It waits for nobody whose account something else holds, and holds the
 /// accounts of the others first: none of them is deleted without this being removed as well, or is given another address.
-/// MariaDB before 10.6 and MySQL before 8 can't leave one out, and wait for it.
 ///
 /// The address is the one their account has while it is held. The one it had when `people` were read may have been
 /// changed since, and it is no longer theirs when somebody who manages users changed it.
@@ -256,9 +270,8 @@ async fn note_these<U: AdminUser>(people: &[Person]) -> laravel::Result<Vec<i64>
     let mut held: BTreeSet<i64> = people.iter().map(engine::key).collect::<laravel::Result<_>>()?;
     let key = U::META.key.name();
     let accounts = reset::users::<U>()?.filter(col(key).is_in(held.iter().copied().collect::<Vec<_>>()));
-    let there = accounts.clone().shared_lock();
-    let there: Vec<U> = match there.clone().skip_locked().get().await {
-        Err(error) if old::is_unknown_to_the_server(&error) => there.get().await?,
+    let there: Vec<U> = match accounts.clone().shared_lock().skip_locked().get().await {
+        Err(error) if old::is_unknown_to_the_server(&error) => to_be_had(&accounts, key, &held).await?,
         there => there?,
     };
     let mut there: BTreeMap<i64, String> = there
@@ -294,6 +307,29 @@ async fn note_these<U: AdminUser>(people: &[Person]) -> laravel::Result<Vec<i64>
     }
 
     Ok(held.into_iter().collect())
+}
+
+/// Those of `accounts`, which have the keys `all`, that nothing else holds, from MariaDB before 10.6. It can't leave one
+/// out, and says no more than that one is held. So where that is so each is asked for alone.
+async fn to_be_had<U: AdminUser>(
+    accounts: &db::Builder,
+    key: &'static str,
+    all: &BTreeSet<i64>,
+) -> laravel::Result<Vec<U>> {
+    let accounts = accounts.clone().shared_lock().no_wait();
+    match accounts.clone().get().await {
+        Err(error) if old::is_held(&error) => {}
+        there => return there,
+    }
+    let mut there = Vec::new();
+    for user in all {
+        match accounts.clone().filter(col(key).eq(*user)).first().await {
+            Err(error) if old::is_held(&error) => {}
+            user => there.extend(user?),
+        }
+    }
+
+    Ok(there)
 }
 
 /// Forgets the address that was noted of somebody who signs in with their password alone, once their

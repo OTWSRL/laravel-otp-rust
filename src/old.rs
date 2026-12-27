@@ -10,14 +10,17 @@ use crate::store::A_CHANGE_TAKES;
 const A_FEW: u64 = 50;
 
 /// Removes a few rows of `table` whose time `at` is `until` or before, whoever's they are. It waits for nobody: one that
-/// something holds is left for the next time. MariaDB before 10.6 and MySQL before 8 can't leave one out, and wait for it.
+/// something holds is left for the next time. MariaDB before 10.6 can't leave one out, and there the others are left too.
 pub(crate) async fn sweep(table: &'static str, at: &'static str, until: Timestamp) -> laravel::Result<()> {
     let old = db::table(table).filter(col(at).le(until)).limit(A_FEW);
 
     // In one change, so that nobody else has them before they are removed.
     change_within(A_CHANGE_TAKES, async move {
         let ids = match old.clone().skip_locked().pluck("id").await {
-            Err(error) if is_unknown_to_the_server(&error) => old.use_write_connection().pluck("id").await?,
+            Err(error) if is_unknown_to_the_server(&error) => match old.no_wait().pluck("id").await {
+                Err(error) if is_held(&error) => return Ok(()),
+                ids => ids?,
+            },
             ids => ids?,
         };
 
@@ -29,10 +32,19 @@ pub(crate) async fn sweep(table: &'static str, at: &'static str, until: Timestam
 /// Whether MySQL or MariaDB refused a statement because it has no such words. It did nothing then, and what the
 /// transaction had done and holds is left as it is.
 pub(crate) fn is_unknown_to_the_server(error: &laravel::Error) -> bool {
+    is_errno(error, 1064)
+}
+
+/// Whether MariaDB says that a row isn't to be had without waiting. The transaction goes on after it.
+pub(crate) fn is_held(error: &laravel::Error) -> bool {
+    is_errno(error, 1205)
+}
+
+fn is_errno(error: &laravel::Error, number: u16) -> bool {
     error
         .downcast_ref::<db::DatabaseError>()
         .and_then(db::DatabaseError::as_server_error)
-        .is_some_and(|server| server.mysql_errno == Some(1064))
+        .is_some_and(|server| server.mysql_errno == Some(number))
 }
 
 /// Removes the rows `ids` of `table`, and holds no other.

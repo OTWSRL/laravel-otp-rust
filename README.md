@@ -308,18 +308,21 @@ so they belong to what is told when somebody asks what is stored about them. Cod
 made with `APP_KEY`, so a copy of the database alone doesn't give a six-digit code away. What was sent is kept for a day,
 for the limits.
 
+Old codes and old counts go fifty at a time, with the next code that is sent and the next wrong one, and one that something
+holds is left for the next time. So is somebody whose account something holds when the settings name a role of theirs: the
+others' addresses are noted, and theirs is tried again. MariaDB before 10.6 can't pass over what is held: there both wait
+for it, up to five seconds at a time. (The framework's own `database` queue asks for the same, and doesn't work with one
+that old: mail that waits in a queue needs another there, such as Redis.)
+
 Deleting a user takes their rows along, in the same transaction, when the application deletes them as a model
 (`delete()`, `destroy()`), as the Users screen does. What they do at that same moment is written before it and removed,
 or not written: once the transaction is through, a second look removes what it couldn't see. That one needs a
 connection, and a line in the log says when it failed. Only a count of wrong codes, their key and a number, can stay for
-up to 30 days. (Old codes and old counts go fifty at a time, with the next code that is sent and the next wrong one. On
-MariaDB that needs 10.6, and so does noting the addresses of a role's people when the settings name it: an older one
-keeps the old ones and notes nobody, and the log says so each time.) However long the application's transaction goes on,
-nobody but the person it deletes or changes is kept waiting by it. They are told after three seconds to try again: until
-it is through nothing is written about them here, no code of theirs is judged, sent or used up, and in between the tries
-they have no connection. (Rows that only refer to their account, as an import writes them, keep nobody waiting.) A mass
-deletion through the query builder tells nobody, as in Laravel: run `otp:reset <id>` for those, which also works for an
-id that is gone.
+up to 30 days. However long the application's transaction goes on, nobody but the person it deletes or changes is kept
+waiting by it. They are told after three seconds to try again: until it is through nothing is written about them here, no
+code of theirs is judged, sent or used up, and in between the tries they have no connection. (Rows that only refer to
+their account, as an import writes them, keep nobody waiting.) A mass deletion through the query builder tells nobody, as
+in Laravel: run `otp:reset <id>` for those, which also works for an id that is gone.
 
 Changes hold their locks in one order: the account of the person they are about, which they don't wait for, or whatever else
 the admin holds for a change to a user, then the one row of `otp_settings`, then the person's row in `otp_people`, then their
@@ -354,8 +357,9 @@ The repository is cloned beside `laravel-admin-rust`, which `Cargo.toml` names b
 ```
 
 `./test-all.sh` is the check before a release. It also runs the Rust tests and the races on PostgreSQL, MySQL and
-MariaDB, the Rust tests on PostgreSQL 11, the oldest version the package was run on, and the browser tests (`e2e/`) in Chromium, Firefox and WebKit. It needs Node, the three browsers
-(`npm ci && npx playwright install chromium firefox webkit`) and four servers, which it never starts or removes:
+MariaDB, the Rust tests on PostgreSQL 11 and, of what an older MariaDB has no words for, on MariaDB 10.5, the oldest
+versions the package was run on, and the browser tests (`e2e/`) in Chromium, Firefox and WebKit. It needs Node, the three
+browsers (`npm ci && npx playwright install chromium firefox webkit`) and five servers, which it never starts or removes:
 
 ```sh
 docker compose -p otp-tests -f tests/databases.yml up -d --wait

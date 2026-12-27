@@ -19,7 +19,7 @@ use otwdesign_admin::{AdminUser, EmailChangedByManager, Person, change_within};
 use crate::channel::Channel;
 use crate::email::{self, Change, Email};
 use crate::store::{self, now};
-use crate::{engine, reset, secrets, sent};
+use crate::{engine, old, reset, secrets, sent};
 
 pub(crate) const TABLE: &str = "otp_people";
 
@@ -246,6 +246,7 @@ async fn noted<U: AdminUser>(people: Vec<Person>) -> Vec<Person> {
 
 /// The same inside the change, and by their keys. It waits for nobody whose account something else holds, and holds the
 /// accounts of the others first: none of them is deleted without this being removed as well, or is given another address.
+/// MariaDB before 10.6 and MySQL before 8 can't leave one out, and wait for it.
 async fn note_these<U: AdminUser>(people: &[Person]) -> laravel::Result<Vec<i64>> {
     let all: BTreeMap<i64, &str> = people
         .iter()
@@ -254,7 +255,11 @@ async fn note_these<U: AdminUser>(people: &[Person]) -> laravel::Result<Vec<i64>
     let of = |users: &BTreeMap<i64, &str>| users.keys().copied().collect::<Vec<_>>();
     let key = U::META.key.name();
     let accounts = reset::users::<U>()?.filter(col(key).is_in(of(&all)));
-    let there: Vec<i64> = accounts.clone().shared_lock().skip_locked().pluck(key).await?;
+    let there = accounts.clone().shared_lock();
+    let there: Vec<i64> = match there.clone().skip_locked().pluck(key).await {
+        Err(error) if old::is_unknown_to_the_server(&error) => there.pluck(key).await?,
+        there => there?,
+    };
     let (mut there, mut held): (BTreeMap<_, _>, BTreeMap<_, _>) =
         all.into_iter().partition(|(user, _)| there.contains(user));
     if !held.is_empty() {

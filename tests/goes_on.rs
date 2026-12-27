@@ -404,10 +404,15 @@ async fn a_role_is_named_while_one_of_its_people_is_changed() -> laravel::Result
                     .assert_redirect_to("/admin");
                 took.push(began.elapsed().as_millis());
             }
+            // MariaDB before 10.6 can't pass over somebody, and notes nobody until it is through.
+            let anybody = db::table("accounts").limit(1).skip_locked();
+            let passes_over = db::transaction(async move |_| anybody.pluck::<i64>("id").await)
+                .await
+                .is_ok();
             let those = db::table("otp_people").filter(db::col("user_id").eq(flo.id));
             assert_eq!(
                 those.count().await?,
-                1,
+                u64::from(passes_over),
                 "one who is held keeps the others from being noted"
             );
             goes_on.commit().await?;

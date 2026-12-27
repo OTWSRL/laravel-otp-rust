@@ -62,3 +62,16 @@ services:
       test: ["CMD", "mariadb", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]
       interval: 1s
       retries: 90
+
+  # The oldest MariaDB the framework makes a model's row on. It has no words for a few things the package asks of the
+  # others, and what is done in the older way there is held here.
+  mariadb105:
+    image: mariadb:10.5
+    environment:
+      MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
+    ports: ["127.0.0.1:33983:3306"]
+    tmpfs: [/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mysql", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]
+      interval: 1s
+      retries: 90

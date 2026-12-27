@@ -9,7 +9,10 @@ It is the admin's sign-in that is held to it, however a session began: at the ad
 application's, by a link in a mail, or by a cookie that remembers a sign-in. The application's own pages are not: they
 take a session as they did.
 
-It is early, and so is everything under it: Laravel Rust is in beta (0.5).
+Laravel has a two-factor sign-in of its own, for the application's pages. Whoever turned that on as well is asked for one
+code at the admin's sign-in page, and not for two: for this package's where they have to use one, and else for Laravel's.
+
+It is early, and so is everything under it: Laravel Rust is in beta (0.7).
 
 ## Installing
 

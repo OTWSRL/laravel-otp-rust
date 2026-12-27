@@ -55,12 +55,12 @@ for asked in 'postgres://postgres@127.0.0.1:54981/otp_e2e' 'sqlite ' 'POSTGRES' 
 done
 
 step "The lock file holds one version of the framework"
-# Spatie's crates take any Laravel Rust from 0.3 up, and the admin takes 0.5. A lock file can hold
-# another one beside 0.5, and nothing compiles then.
+# Spatie's crates take any Laravel Rust from 0.3 up, and the admin takes 0.7. A lock file can hold
+# another one beside 0.7, and nothing compiles then.
 versions=$(awk '/^name = "laravel-rust"$/ { getline; print }' Cargo.lock)
-if [ "$versions" != 'version = "0.5.0"' ]; then
+if [ "$versions" != 'version = "0.7.0"' ]; then
     echo "Cargo.lock holds these versions of laravel-rust: $versions" >&2
-    echo "It has to hold 0.5.0 and no other: cargo update -p laravel-rust@<the other> --precise 0.5.0" >&2
+    echo "It has to hold 0.7.0 and no other: cargo update -p laravel-rust@<the other> --precise 0.7.0" >&2
     exit 1
 fi
 

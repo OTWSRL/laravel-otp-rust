@@ -210,6 +210,11 @@ const TRIED_FOR: Duration = Duration::from_secs(3);
 const TRIED_AFTER: u32 = 40;
 const OR_LATER: u32 = 120;
 
+/// How many milliseconds until it is tried again, by the last digits of a clock: another each time.
+fn again_after(began: Duration) -> i64 {
+    i64::from(TRIED_AFTER + began.subsec_micros() % OR_LATER)
+}
+
 /// Does `change`, and does it again for a while when it found somebody's account held ([`Held`]). It holds nothing
 /// between the times, no connection either.
 pub(crate) async fn tried<T, F: Future<Output = laravel::Result<T>>>(change: impl Fn() -> F) -> laravel::Result<T> {
@@ -217,9 +222,7 @@ pub(crate) async fn tried<T, F: Future<Output = laravel::Result<T>>>(change: imp
     loop {
         match change().await {
             Err(error) if error.is::<Held>() && began.elapsed() < TRIED_FOR => {
-                // The last digits of a clock: another each time.
-                let uneven = began.elapsed().subsec_micros() % OR_LATER;
-                laravel::task::sleep(i64::from(TRIED_AFTER + uneven).milliseconds()).await;
+                laravel::task::sleep(again_after(began.elapsed()).milliseconds()).await;
             }
             ended => return ended,
         }
@@ -677,4 +680,21 @@ pub(crate) async fn forget_browsers(user: i64) -> laravel::Result<()> {
     theirs(BROWSERS, user).delete().await?;
 
     people::ask_again(user).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two that found each other in the way at the same moment don't both come back at the next one.
+    #[test]
+    fn whoever_finds_an_account_held_comes_back_at_uneven_times() {
+        let waits: Vec<_> = (0..240)
+            .map(|nth| again_after(Duration::from_micros(3_000 + nth)))
+            .collect();
+
+        assert_eq!(waits.iter().min(), Some(&40));
+        assert_eq!(waits.iter().max(), Some(&159));
+        assert!(waits.windows(2).all(|two| two[0] != two[1]));
+    }
 }

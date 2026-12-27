@@ -999,6 +999,51 @@ async fn whoever_is_held_as_a_role_is_named_keeps_no_other_change_waiting() -> l
     own.drop(&app).await
 }
 
+/// Whoever is held for longer than the ten seconds they are tried isn't noted, and nobody goes on with it. The next save of
+/// the settings does.
+#[laravel::test]
+async fn whoever_is_held_for_long_as_a_role_is_named_is_given_up() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_named_long").await?;
+    let app = Own::served_with(&world, &own.url, "5");
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let eli = account("Eli", "editor").await?;
+        let mut names = Browser::new(&app);
+        names.sign_in(&ada).await.assert_redirect_to("/admin");
+        let is_noted = async || {
+            let noted = db::table("otp_people").filter(db::col("user_id").eq(eli.id));
+            let address = noted.value::<Option<String>>("address").await?.flatten();
+
+            Ok::<_, laravel::Error>(address == Some(eli.email.clone()))
+        };
+
+        let mut goes_on = db::begin().await?;
+        let of = db::table("accounts").filter(db::col("id").eq(eli.id));
+        goes_on
+            .scope(async |_| of.update(db::values! { name: "Eli" }).await)
+            .await?;
+        let editor = role("editor").await?;
+        saves(&mut names, &[("roles", &editor)]).await;
+        laravel::task::sleep(12.seconds()).await;
+        goes_on.rollback().await?;
+        laravel::task::sleep(1_500.milliseconds()).await;
+        assert!(!is_noted().await?, "somebody goes on with it");
+
+        saves(&mut names, &[("roles", &editor)]).await;
+        assert!(is_noted().await?);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
 /// MariaDB before 10.6 doesn't know the words that leave out whoever is held, and says no more than that somebody is. It
 /// may be set up to undo all of a change then, as PostgreSQL does. The others are noted all the same. The words are refused
 /// here in the server's place, as that one refuses them.

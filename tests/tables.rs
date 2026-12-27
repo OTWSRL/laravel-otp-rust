@@ -38,7 +38,10 @@ fn named<'a>(says: &'a str, words: &str) -> Vec<&'a str> {
 /// Gives the application's table `otp_settings` another name, and its indexes, as the migration `says` to, in the words
 /// that the database has for it.
 async fn gives_way(says: &str) -> laravel::Result<()> {
-    assert!(says.contains("has a table, a view or a sequence of that name for itself"), "{says}");
+    assert!(
+        says.contains("has a table, a view or a sequence of that name for itself"),
+        "{says}"
+    );
     let indexes = named(says, "They are ");
     let is_sqlite = database().0 == "sqlite";
     if is_sqlite {

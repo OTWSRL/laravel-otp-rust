@@ -558,6 +558,11 @@ impl Own {
         with_this_package(host(world, url)).create()
     }
 
+    /// The same as it is served: in the environment `testing` a change of the admin's is a part of a test's transaction.
+    pub fn served(world: &World, url: &str) -> Application {
+        with_this_package(host(world, url).with_env("APP_ENV", "staging")).create()
+    }
+
     /// Takes it away, once `app` has let go of it.
     pub async fn drop(self, app: &Application) -> laravel::Result<()> {
         app.scope(async || {

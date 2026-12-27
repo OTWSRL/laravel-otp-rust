@@ -291,7 +291,14 @@ pub(crate) async fn address_changed<U: AdminUser>(event: Event<Updated<U>>) -> l
         return Ok(());
     }
 
-    write(values! { user_id: user, address: before }, ["address"]).await
+    // That transaction is the application's, and goes on for as long as it likes. MySQL and MariaDB lock the place behind
+    // a row that an upsert finds, and the place of one that an update doesn't find: others' may belong in either.
+    if !row(user).use_write_connection().exists().await? {
+        db::table(TABLE).insert_or_ignore(values! { user_id: user }).await?;
+    }
+    row(user).update(values! { address: before }).await?;
+
+    Ok(())
 }
 
 fn text<'a>(value: &'a db::Value<'_>) -> Option<&'a str> {

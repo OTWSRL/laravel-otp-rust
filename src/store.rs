@@ -4,11 +4,12 @@
 //! this package. It comes after whatever the admin holds for a change, and in front of every other
 //! row here, so no two changes wait for each other in a circle.
 
-use laravel::db::{self, Builder, col, values};
+use laravel::db::{self, Builder, col, exists, values};
 use laravel::time::{Timestamp, ToSpan};
 use otwdesign_admin::{Person, Values, Visit, change_within};
 
 use crate::names::APP;
+use crate::old;
 use crate::people;
 use crate::rules::{ROW, Rules, TABLE};
 use crate::secrets::{self, BACKUP_CODES, Keys};
@@ -203,9 +204,9 @@ pub(crate) const A_CHANGE_TAKES: u16 = 5;
 
 /// Writes something about `person`, outside any change of the admin's, and gives `None` when they are gone.
 ///
-/// Whoever is deleted leaves nothing here. The listener for that holds the settings' row while it
-/// removes what there is, so whatever is written behind the same row is written before it, and removed,
-/// or finds nobody there.
+/// Whoever is deleted leaves nothing here. Their account is held first, so that it is there until this is written, or
+/// is gone and nothing is; and [`forget_the_rest`] removes what was written before that. It is held in front of the
+/// settings' row: who deletes or changes somebody may take their time, and only whoever is that person waits for it.
 pub(crate) async fn note<T: Send + 'static>(
     person: &Person,
     written: impl Future<Output = laravel::Result<T>> + Send + 'static,
@@ -213,10 +214,10 @@ pub(crate) async fn note<T: Send + 'static>(
     let person = person.clone();
 
     change_within(A_CHANGE_TAKES, async move {
-        hold_unread().await?;
         if !person.is_there().await? {
             return Ok(None);
         }
+        hold_unread().await?;
 
         written.await.map(Some)
     })
@@ -409,7 +410,7 @@ pub(crate) async fn reset(user: i64) -> laravel::Result<Gone> {
     Ok(gone)
 }
 
-/// Removes every row of somebody who is no more.
+/// Removes every row of somebody who is no more, inside a transaction.
 pub(crate) async fn forget(user: i64) -> laravel::Result<Gone> {
     hold_unread().await?;
     // First, as in every change to more than one of a person's rows.
@@ -425,6 +426,39 @@ pub(crate) async fn forget(user: i64) -> laravel::Result<Gone> {
         set_up: found > 0,
         left: left > 0,
     })
+}
+
+/// Removes what there is about somebody inside the transaction that deletes them. That one is the application's, and
+/// goes on for as long as it likes, so nothing is held here that anybody else needs: not the settings' row, which
+/// everybody who is sent a code waits for, and not the place where MySQL and MariaDB look for somebody's rows, where
+/// others' may belong. What is written about them until it is through is [`forget_the_rest`]'s to remove.
+pub(crate) async fn goes_with(user: i64) -> laravel::Result<()> {
+    for table in [people::TABLE, METHODS, BACKUPS, BROWSERS, CODES, tries::TABLE] {
+        let ids = theirs(table, user).use_write_connection().pluck("id").await?;
+        old::remove(table, ids).await?;
+    }
+
+    Ok(())
+}
+
+/// Removes what was written about somebody while they were being deleted, once that is through. Behind the settings'
+/// row whatever was written is there to be seen, and whoever comes after it finds that the account is gone. `account`
+/// is where it was: what somebody has who was added under the same key since stays theirs.
+pub(crate) async fn forget_the_rest(user: i64, account: Builder) -> laravel::Result<()> {
+    change_within(A_CHANGE_TAKES, async move {
+        hold_unread().await?;
+        let is_left = [METHODS, BACKUPS, BROWSERS, CODES, tries::TABLE]
+            .into_iter()
+            .fold(exists(theirs(people::TABLE, user)), |is_left, table| {
+                is_left | exists(theirs(table, user))
+            });
+        if settings().filter(is_left).exists().await? && !account.use_write_connection().exists().await? {
+            forget(user).await?;
+        }
+
+        Ok(())
+    })
+    .await
 }
 
 fn theirs(table: &str, user: i64) -> Builder {
@@ -538,10 +572,10 @@ pub(crate) async fn remember(person: &Person, user: i64, browser: &str, days: u1
     let (person, browser) = (person.clone(), browser.to_owned());
 
     change_within(A_CHANGE_TAKES, async move {
-        let days = days.min(hold().await?.remember_days);
         if !person.is_there().await? {
             return Ok(());
         }
+        let days = days.min(hold().await?.remember_days);
         let now = now();
         theirs(BROWSERS, user)
             .filter(col("expires_at").le(now) | col("browser_hash").eq(browser.as_str()))

@@ -19,6 +19,7 @@ mod config;
 mod email;
 mod engine;
 mod names;
+mod old;
 mod people;
 mod reset;
 mod rules;
@@ -80,6 +81,7 @@ impl<U: AdminUser> ServiceProvider for OtpServiceProvider<U> {
         app.commands().add::<reset::Reset<U>>();
         app.events()
             .listen_at_dispatch(reset::goes_with::<U>)
+            .listen(reset::goes_after::<U>)
             .listen_at_dispatch(people::address_changed::<U>)
             .listen_at_dispatch(people::address_given::<U>);
     }

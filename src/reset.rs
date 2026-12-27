@@ -4,7 +4,7 @@
 use std::marker::PhantomData;
 
 use laravel::console::{Command, Console, clap};
-use laravel::db::{self, Builder};
+use laravel::db::{self, Builder, col};
 use laravel::event::Event;
 use laravel::model::Deleted;
 use otwdesign_admin::{AdminUser, IntegerKey, Made, NotKnown, Person, by_mail, made_within};
@@ -61,10 +61,10 @@ impl<U: AdminUser> Command for Reset<U> {
         let (person, to_the_account) = (Person::of(&user).await?, self.to_the_account);
         let email = person.email().to_owned();
         let did = made_within(store::A_CHANGE_TAKES, async move |_| {
-            store::hold_unread().await?;
             if !person.is_there().await? {
                 return Ok(Did::Gone);
             }
+            store::hold_unread().await?;
             if !to_the_account && let Some(goes) = goes_elsewhere(id, person.email()).await? {
                 return Ok(Did::GoesElsewhere(goes));
             }
@@ -283,10 +283,29 @@ async fn find<U: AdminUser>(named: &str) -> laravel::Result<Found<U>> {
 }
 
 /// A user who is deleted leaves nothing here. It runs inside the transaction that deletes them, so
-/// both happen or neither does.
+/// both happen or neither does, and [`goes_after`] once that is through.
 pub(crate) async fn goes_with<U: AdminUser>(event: Event<Deleted<U>>) -> laravel::Result<()> {
     if let Ok(user) = event.model.auth_id().to_string().parse() {
-        store::forget(user).await?;
+        store::goes_with(user).await?;
+    }
+
+    Ok(())
+}
+
+/// What they did while they were being deleted goes as well. It is said when that can't be: nobody asks again, and
+/// `otp:reset` with their id takes it away.
+pub(crate) async fn goes_after<U: AdminUser>(event: Event<Deleted<U>>) -> laravel::Result<()> {
+    let Ok(user) = event.model.auth_id().to_string().parse() else {
+        return Ok(());
+    };
+    let account = users::<U>()?.filter(col(U::META.key.name()).eq(user));
+    if let Err(error) = store::forget_the_rest(user, account).await {
+        // Nothing fails for it: what the application does after the deletion is still to come.
+        tracing::error!(
+            user,
+            reason = format!("{error:#}"),
+            "Two-step sign-in: something may be left of somebody who was deleted. Run `otp:reset` with their id"
+        );
     }
 
     Ok(())

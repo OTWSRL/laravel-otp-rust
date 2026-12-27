@@ -509,6 +509,40 @@ def a_deletion_that_is_not_kept_yet(rounds):
             check(left == 0, f"{left} rows of {table} are left of somebody who is gone: {answers}")
 
 
+def what_is_cleaned_up_beside_a_row_that_is_held(rounds):
+    """The first wrong code in a row removes a few old counts of anybody's, and a code that is sent removes the old
+    ones. Somebody else's new row is held meanwhile, as it is by an application that deletes them in a long
+    transaction: nobody waits for it, and the old ones are gone."""
+    ago = "now() at time zone 'utc'" if DATABASE == "postgres" else "utc_timestamp()"
+    for nth in range(rounds):
+        email, user = CROWD.person()
+        browser, _, _ = with_an_app(email)
+        other = waiting(email, 1)[0]
+        somebody = 900_000 + nth
+        for days, count in ((40, 12), (0, 1)):
+            for one_of in range(count):
+                whose = somebody if days == 0 else 910_000 + one_of
+                at = f"{ago} - interval '{days}' day"
+                sql(f"insert into otp_tries (user_id, browser, wrong, last_at) values ({whose}, '', 1, {at})")
+                sql("insert into otp_codes (user_id, purpose, channel, sent_to, code_hash, known, expires_at, created_at)"
+                    f" values ({whose}, 'sign_in', 'email', 'nobody', 'none', false, {at}, {at})")
+        for rows, what, does in (
+            ("otp_tries", "a wrong code", lambda: other.type_code("app", "000000")[0]),
+            ("otp_codes", "a code that is sent", lambda: browser.press("start", way="email")[0]),
+        ):
+            # By its key: MySQL and MariaDB would hold the place beside it too, where the new row belongs.
+            held = hold(f"{rows} where id = {one(f'select max(id) from {rows} where user_id = {somebody}')}", 5)
+            began = time.monotonic()
+            answer = does()
+            took = time.monotonic() - began
+            check(answer in (200, 302, 422), f"{what} was answered {answer}")
+            check(took < 2.5, f"{what} waited {took:.1f} s for a row of somebody else's")
+            left = one(f"select count(*) from {rows} where user_id between 910000 and 910100")
+            check(left == 0, f"{left} old rows of {rows} are left")
+            held.wait()
+            sql(f"delete from {rows} where user_id >= 900000")
+
+
 def an_account_that_is_saved_after_it_was_deleted(rounds):
     """The application saves an address of an account that it read before somebody deleted it: the framework tells of
     a change all the same, and nothing is written about somebody who is gone."""
@@ -549,16 +583,16 @@ def the_last_way_beside_the_rule_that_needs_it(rounds):
 
 def a_first_code_beside_another_address(rounds):
     """The first code comes back from an address, or a set-up is confirmed with one, at the moment a manager gives the
-    person another address: the one before isn't theirs again, whichever is first."""
+    person another address: the one before isn't theirs again, whichever is first, and lets nobody in once the manager
+    was."""
     admin = Browser(1)
     admin.sign_in("ada-chromium@example.test")
     for nth in range(rounds):
         email, user = CROWD.person()
-        # The person waits for the settings, and the manager's change for nothing; or both for the code that was sent,
-        # each with what it holds by then.
-        behind = nth % 2 == 0
-        at_the_code = nth % 8 > 3 and not behind
-        sets_up = nth % 4 > 1
+        # Both wait for the account, and one is in front; or both for the code that was sent, each with what it holds
+        # by then; or for nothing.
+        first = ["the manager", "the person", "whoever is", "the person, at the code"][nth % 4]
+        sets_up = nth % 8 > 3
         if sets_up:
             browser = Browser(0)
             browser.sign_in(email)
@@ -571,18 +605,51 @@ def a_first_code_beside_another_address(rounds):
         code = mailed(email)[-1]
         path = f"/admin/users/{user}/edit"
         seen = options(admin, path)
-        does = [
-            lambda: browser.press("confirm", code=code, **confirm)[0] if sets_up else browser.type_code("email", code)[0],
-            lambda: saves(admin, path, seen, email=f"new-{email}"),
-        ]
-        if at_the_code:
-            answers = in_order(*does, rows=f"otp_codes where user_id = {user}")
-        else:
-            answers = in_order(*does) if behind else at_once(does)
+        types = lambda: browser.press("confirm", code=code, **confirm)[0] if sets_up else browser.type_code("email", code)[0]
+        gives = lambda: saves(admin, path, seen, email=f"new-{email}")
+        account = f"accounts where id = {user}"
+        answers = {
+            "the manager": lambda: in_order(gives, types, rows=account),
+            "the person": lambda: in_order(types, gives, rows=account),
+            "whoever is": lambda: at_once([types, gives]),
+            "the person, at the code": lambda: in_order(types, gives, rows=f"otp_codes where user_id = {user}"),
+        }[first]()
         noted = sql(f"select coalesce(address, '-') from otp_people where user_id = {user}")
-        check(max(answers) < 500 and noted == ["-"], f"codes go to {noted}, round {nth}: {answers}")
-        check(sets_up or not (behind and browser.inside()), "a code that went to the address before signed somebody in")
+        check(max(answers) < 500 and noted == ["-"], f"codes go to {noted}, first {first}, round {nth}: {answers}")
+        check(sets_up or first != "the manager" or not browser.inside(),
+              "a code that went to the address before signed somebody in")
         sql("update otp_settings set choices = '{}'")
+
+
+def somebody_who_would_stay(rounds):
+    """Whatever is written about a person holds their account for a moment. Somebody who has it written again and again,
+    on every connection there is for that, can still be deleted."""
+    admin = Browser(1)
+    admin.sign_in("ada-chromium@example.test")
+    for _ in range(rounds):
+        email, user = CROWD.person()
+        browser, _, _ = with_an_app(email)
+        over = threading.Event()
+
+        def stays():
+            while not over.is_set():
+                browser.press("start_app")
+
+        crowd = [threading.Thread(target=stays) for _ in range(12)]
+        for one_ in crowd:
+            one_.start()
+        time.sleep(0.5)
+        began = time.monotonic()
+        answer = admin.send("/admin/users/bulk", [("action", "delete"), ("ids[]", str(user))])[0]
+        took = time.monotonic() - began
+        over.set()
+        for one_ in crowd:
+            one_.join()
+        check(one(f"select count(*) from accounts where id = {user}") == 0, f"{email} is there still: {answer}")
+        check(took < 3, f"the deletion took {took:.1f} s")
+        for table in set(TABLES) - {"otp_tries"}:
+            left = one(f"select count(*) from {table} where user_id = {user}")
+            check(left == 0, f"{left} rows of {table} are left of somebody who is gone")
 
 
 ROUNDS = [
@@ -602,9 +669,11 @@ if DATABASE != "sqlite":
         ("somebody is deleted, and what they do meanwhile", somebody_who_is_deleted, 4),
         ("a way turned on behind what takes all away", a_way_beside_what_takes_all_away, 4),
         ("what somebody does whose deletion isn't kept yet", a_deletion_that_is_not_kept_yet, 2),
+        ("what is cleaned up beside a row that is held", what_is_cleaned_up_beside_a_row_that_is_held, 2),
         ("an account that is saved after it was deleted", an_account_that_is_saved_after_it_was_deleted, 2),
         ("a last way beside the rule that needs it", the_last_way_beside_the_rule_that_needs_it, 3),
         ("a first code beside another address", a_first_code_beside_another_address, 8),
+        ("somebody who would stay", somebody_who_would_stay, 2),
     ]
 # Words of the names of some, for a run of those alone.
 ONLY = sys.argv[2:]

@@ -309,12 +309,16 @@ made with `APP_KEY`, so a copy of the database alone doesn't give a six-digit co
 for the limits.
 
 Deleting a user takes their rows along, in the same transaction, when the application deletes them as a model (`delete()`,
-`destroy()`), as the Users screen does. What they do at that same moment is written before it and removed, or not written;
-only a count of wrong codes, their key and a number, can stay for up to 30 days. A mass deletion through the query builder tells nobody, as in Laravel: run
+`destroy()`), as the Users screen does. What they do at that same moment is written before it and removed, or not written:
+once the transaction is through, a second look removes what it couldn't see. That one needs a connection, and a line in the
+log says when it failed. Only a count of wrong codes, their key and a number, can stay for up to 30 days. (Old codes and old counts go fifty at a
+time, with the next code that is sent and the next wrong one. On MariaDB that needs 10.6: an older one keeps them, and the log
+says so each time.) However long the
+application's transaction goes on, nobody but the person it deletes or changes waits for it. A mass deletion through the query builder tells nobody, as in Laravel: run
 `otp:reset <id>` for those, which also works for an id that is gone.
 
-Changes hold their locks in one order: what the admin holds for a change to a user, then the one row of `otp_settings`,
-then the person's row in `otp_people`, then their other rows. A change to an address begins at `otp_people`. A code is used by an update that only one of two requests can make.
+Changes hold their locks in one order: the account of the person they are about, or whatever else the admin holds for a
+change to a user, then the one row of `otp_settings`, then the person's row in `otp_people`, then their other rows. A change to an address begins at `otp_people`. A code is used by an update that only one of two requests can make.
 
 ## What it costs
 
@@ -329,6 +333,11 @@ then the person's row in `otp_people`, then their other rows. A change to an add
 | Memory | Less than 1 MB more of 36 MB, after 1,500 pages and 60 sign-ins |
 
 `tests/queries.rs` holds the statements and the page data.
+
+A code that is sent or that is right is a change, and one of those that the application can spare connections for. Where
+something of the application's hangs after as many changes as that (six with ten connections, one with five or fewer), whoever
+signs in with a code is told after five seconds that nothing was changed, and gets in once that is through or this copy
+of the application was started again. Sign-ins without a code go on. The admin's README has the table, beside `DB_MAX_CONNECTIONS`.
 
 ## Not in this version
 

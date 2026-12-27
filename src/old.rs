@@ -1,0 +1,61 @@
+//! Rows are removed by their keys, and those that nothing counts any more a few at a time, by whoever comes by.
+
+use laravel::db::{self, AssertSqlSafe, Driver, col};
+use laravel::time::Timestamp;
+
+/// How many old ones go at a time.
+const A_FEW: u64 = 50;
+
+/// Removes a few rows of `table` whose time `at` is `until` or before, whoever's they are. It waits for nobody: one that
+/// something holds is left for the next time.
+pub(crate) async fn sweep(table: &'static str, at: &'static str, until: Timestamp) -> laravel::Result<()> {
+    let old = db::table(table).filter(col(at).le(until)).limit(A_FEW);
+    let ids = old.skip_locked().pluck("id").await?;
+
+    remove_those(table, ids, Some((at, until))).await
+}
+
+/// Removes the rows `ids` of `table`, and holds no other.
+pub(crate) async fn remove(table: &'static str, ids: Vec<i64>) -> laravel::Result<()> {
+    remove_those(table, ids, None).await
+}
+
+/// The same, where they are `old` still: one may count anew since it was read.
+///
+/// They go in the order of their keys. MySQL and MariaDB read the whole of a small table for a statement that names many
+/// of its rows in a list. They wait for each row in it that is held then, and hold all of it until the transaction is
+/// through. So they are given the keys as a table, and look each of them up.
+async fn remove_those(
+    table: &'static str,
+    mut ids: Vec<i64>,
+    old: Option<(&'static str, Timestamp)>,
+) -> laravel::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    ids.sort_unstable();
+    let connection = db::default_connection()?;
+    if !matches!(connection.driver(), Driver::MySql | Driver::MariaDb) {
+        let named = db::table(table).filter(col("id").is_in(ids));
+        let named = match old {
+            Some((at, until)) => named.filter(col(at).le(until)),
+            None => named,
+        };
+
+        return named.delete().await.map(drop);
+    }
+    // The names are this package's own, and the values are bound.
+    let keys = vec!["select cast(? as unsigned) as id"; ids.len()].join(" union all ");
+    let are_old = old.map_or_else(String::new, |(at, _)| format!(" where named.{at} <= ?"));
+    let removal = connection.query(AssertSqlSafe(format!(
+        "delete named from ({keys}) by_key \
+         straight_join {table} named force index (primary) on named.id = by_key.id{are_old}"
+    )));
+    let removal = ids.into_iter().fold(removal, |removal, id| removal.bind(id));
+    let removal = match old {
+        Some((_, until)) => removal.bind(until),
+        None => removal,
+    };
+
+    removal.delete().await.map(drop)
+}

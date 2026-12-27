@@ -12,6 +12,7 @@
 use laravel::db::{self, Condition, col, excluded, exists, values};
 use laravel::time::{Timestamp, ToSpan};
 
+use crate::old;
 use crate::store::now;
 
 pub(crate) const TABLE: &str = "otp_tries";
@@ -140,21 +141,7 @@ impl Tries {
 /// Removes a few counts of long ago, whoever's they are, with the first wrong code of a row. They count nothing any
 /// more, and one that was written for somebody while they were being deleted is nobody's to remove.
 async fn sweep() {
-    /// How many at a time.
-    const A_FEW: u64 = 50;
-
-    let old = || db::table(TABLE).filter(col("last_at").le(long_ago()));
-    let swept = async {
-        // Read first, and removed by their keys: a statement that looks through the whole table to remove
-        // from it would hold all of it on MySQL.
-        let ids: Vec<i64> = old().limit(A_FEW).pluck("id").await?;
-        if !ids.is_empty() {
-            old().filter(col("id").is_in(ids)).delete().await?;
-        }
-
-        Ok::<_, laravel::Error>(())
-    };
-    if let Err(error) = swept.await {
+    if let Err(error) = old::sweep(TABLE, "last_at", long_ago()).await {
         tracing::warn!(%error, "Two-step sign-in: old counts of wrong codes couldn't be removed");
     }
 }

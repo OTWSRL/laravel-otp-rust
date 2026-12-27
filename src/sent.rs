@@ -8,6 +8,7 @@ use otwdesign_admin::{Person, change_within};
 
 use crate::channel::{AnyChannel, Message, Purpose};
 use crate::config;
+use crate::old;
 use crate::secrets::{self, Keys, without};
 use crate::store::{self, now};
 use crate::tries::Tries;
@@ -137,6 +138,10 @@ pub(crate) async fn send(person: &Person, letter: Letter) -> laravel::Result<Res
     let (asked, person) = (letter.clone(), person.clone());
     let issued = change_within(store::A_CHANGE_TAKES, async move {
         let letter = asked;
+        // Deleted meanwhile: nobody would ever take the row away.
+        if !person.is_there().await? {
+            return Ok(Err(NOT_NOW));
+        }
         let rules = store::hold().await?;
         let now = now();
         let hour = col("created_at").gt(now - 1.hour());
@@ -151,10 +156,6 @@ pub(crate) async fn send(person: &Person, letter: Letter) -> laravel::Result<Res
             .await?;
         if let Some(refusal) = refusal(&earlier, &letter, &sent_to, rules.setup_limit, now) {
             return Ok(Err(refusal));
-        }
-        // Deleted meanwhile: nobody would ever take the row away.
-        if !person.is_there().await? {
-            return Ok(Err(NOT_NOW));
         }
         let id = db::table(TABLE)
             .insert_get_id(
@@ -207,11 +208,10 @@ pub(crate) async fn send(person: &Person, letter: Letter) -> laravel::Result<Res
     Ok(Err(NOT_SENT))
 }
 
-/// Removes what is older than a day: nothing counts it any more. A failure costs nothing but
+/// Removes some of what is older than a day: nothing counts it any more. A failure costs nothing but
 /// the rows' room, so it is said and not passed on.
 async fn clean_up(now: Timestamp) {
-    let old = db::table(TABLE).filter(col("created_at").lt(now - 24.hours()));
-    if let Err(error) = old.delete().await {
+    if let Err(error) = old::sweep(TABLE, "created_at", now - 24.hours()).await {
         tracing::warn!(%error, "Two-step sign-in: old codes couldn't be removed");
     }
 }

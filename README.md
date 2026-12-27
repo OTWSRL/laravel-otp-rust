@@ -60,9 +60,8 @@ Three things of the application's are needed:
   doesn't hold them back. In a queue each job waits for those before it, so a flood of queued mails does. **Where a page
   of yours queues mails for strangers, give them a queue of their own:** `OTP_QUEUE=notices`, and a worker that looks
   there first, `cargo run -- queue:work --queue=notices,default`. Without a worker for it nobody is told anything.
-  With `database`, that takes the framework's `jobs` tables and a worker (`cargo run -- queue:work`); on MariaDB that
-  queue of the framework's needs 10.6, and an older one needs another queue, such as Redis. Codes don't wait for a worker:
-  they are sent at once. With `sync`, the mail is sent while nobody waits for it, and one that is on its way when the
+  With `database`, that takes the framework's `jobs` tables and a worker (`cargo run -- queue:work`). Codes don't wait for
+  a worker: they are sent at once. With `sync`, the mail is sent while nobody waits for it, and one that is on its way when the
   application stops is lost.
 
 **And one thing of its pages.** A page of the application's own where a signed-in person changes the address or the
@@ -318,8 +317,8 @@ wait.
 
 ## What is stored
 
-On SQLite, PostgreSQL, MySQL and MariaDB. The framework asks for MySQL 8.0.19 (its own `upsert`, which its sessions in the
-database go through) and MariaDB 10.5.
+On SQLite, PostgreSQL, MySQL and MariaDB. The framework asks for MySQL 8.0.19 and MariaDB 10.6: its `upsert`, which its
+sessions in the database go through, fails on an earlier one.
 
 Seven tables: `otp_settings`, `otp_methods` (which ways, an app's secret encrypted with `APP_KEY`, an address somebody
 named for a channel), `otp_backup_codes`, `otp_codes`, `otp_browsers`, `otp_people` (the address of the account that a code
@@ -330,11 +329,10 @@ made with `APP_KEY`, so a copy of the database alone doesn't give a six-digit co
 for the limits.
 
 Old codes and old counts go fifty at a time, with the next code that is sent and the next wrong one, and one that something
-holds is left for the next time. MariaDB before 10.6 can't pass over one, and leaves the other old ones for the next time
-too. When the settings name a role that must use a code, the address of each of its people is noted; of somebody whose
-account something holds then, it is noted as it is once that is through. That is tried for ten seconds, and a line in the
-log says how many are left out. On a MariaDB before 10.6 it isn't tried again, and one account that something holds, whoever's
-it is, can leave out everybody of the role: save the settings again when the log says so. None of this waits for anybody.
+holds is left for the next time. When the settings name a role that must use a code, the address of each of its people is
+noted; of somebody whose account something holds then, it is noted as it is once that is through. That is tried for ten
+seconds, and a line in the log says how many are left out: save the settings again when it does. None of this waits for
+anybody.
 
 Deleting a user takes their rows along, in the same transaction, when the application deletes them as a model
 (`delete()`, `destroy()`), as the Users screen does. What they do at that same moment is written before it and removed,
@@ -382,7 +380,7 @@ The repository is cloned beside `laravel-admin-rust`, which `Cargo.toml` names b
 ```
 
 `./test-all.sh` is the check before a release. It also runs the Rust tests and the races on PostgreSQL, MySQL and
-MariaDB, the Rust tests on PostgreSQL 11 and, of what an older MariaDB has no words for, on MariaDB 10.5, the oldest
+MariaDB, the Rust tests on PostgreSQL 11 and MariaDB 10.6 too, the oldest
 versions the package was run on, and the browser tests (`e2e/`) in Chromium, Firefox and WebKit. It needs Node, the three
 browsers (`npm ci && npx playwright install chromium firefox webkit`) and five servers, which it never starts or removes:
 

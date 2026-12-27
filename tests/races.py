@@ -672,7 +672,7 @@ def a_stop_while_somebody_is_held(_):
     seen = options(admin, SETTINGS)
     held = hold(f"accounts where id = {user}", 14)
     saves(admin, SETTINGS, seen, roles=role)
-    time.sleep(1.2)
+    time.sleep(4)
     copy = subprocess.run(["lsof", "-nP", "-iTCP:8982", "-sTCP:LISTEN", "-t"], capture_output=True, text=True)
     pid = copy.stdout.split()[0]
     began = time.monotonic()
@@ -682,7 +682,10 @@ def a_stop_while_somebody_is_held(_):
     took = time.monotonic() - began
     check(took < 4, f"it stopped after {took:.1f} s")
     log = (HERE / "target" / "races-8982.log").read_text(errors="replace")
-    check("the address of 1 of its people isn't noted" in log, "the log doesn't say that somebody isn't noted")
+    lines = [line for line in log.splitlines() if "the address of 1 of its people isn't noted" in line]
+    check(len(lines) == 1, f"the log says it {len(lines)} times that somebody isn't noted")
+    # Each try is a task that the one before began. It isn't named in the log as that one's.
+    check(all(line.count(":background") <= 2 for line in lines), f"the line grows with the tries: {lines}")
     held.terminate()
     held.wait()
 

@@ -210,7 +210,7 @@ pub(crate) async fn note_addresses<U: AdminUser>(roles: Vec<String>) -> laravel:
 
     // Work of its own. What follows a save of the settings has that one's leave to hold a connection until it is
     // through, and with few connections nobody could save their profile meanwhile.
-    note_later::<U>(held, Instant::now(), tracing::Span::current())
+    note_later::<U>(held, Instant::now(), None)
 }
 
 /// How long those who weren't to be had are tried, and how long after each time.
@@ -218,13 +218,15 @@ const HELD_TRIED_FOR: Duration = Duration::from_secs(10);
 const HELD_TRIED_EVERY_MS: i64 = 500;
 
 /// Notes those of `held` in a moment, who weren't to be had, and tries it for ten seconds from `since` on. It has a
-/// connection for as long as it writes and none in between. Each time is a task of its own, begun in the `request`'s span:
-/// an application that is told to stop waits for one of them and begins no other.
-fn note_later<U: AdminUser>(held: Vec<Person>, since: Instant, request: tracing::Span) -> laravel::Result<()> {
+/// connection for as long as it writes and none in between. Each time is a task of its own: an application that is told to
+/// stop waits for one of them and begins no other. Those after the `first` begin in its span, and not each in the one
+/// before.
+fn note_later<U: AdminUser>(held: Vec<Person>, since: Instant, first: Option<tracing::Span>) -> laravel::Result<()> {
     let many = held.len();
-    let span = request.clone();
+    let span = first.clone().unwrap_or_else(tracing::Span::none);
     let begun = span.in_scope(|| {
         laravel::task::background(async move {
+            let first = first.unwrap_or_else(tracing::Span::current);
             laravel::task::sleep(HELD_TRIED_EVERY_MS.milliseconds()).await;
             let mut still = Vec::new();
             for some in held.chunks(PAGE) {
@@ -237,7 +239,7 @@ fn note_later<U: AdminUser>(held: Vec<Person>, since: Instant, request: tracing:
                 return Err(laravel::Error::msg(not_noted(still.len())));
             }
 
-            note_later::<U>(still, since, request)
+            note_later::<U>(still, since, Some(first))
         })
     });
 

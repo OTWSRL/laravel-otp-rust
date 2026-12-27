@@ -463,6 +463,12 @@ pub fn without(world: &World) -> ApplicationBuilder {
     host(world, &database().1).refresh_database()
 }
 
+fn in_production(world: &World, url: &str) -> ApplicationBuilder {
+    host(world, url)
+        .with_env("APP_ENV", "staging")
+        .with_env("APP_DEBUG", "false")
+}
+
 /// The same on the database at `url`, with nothing of a test's own around what it does there.
 fn host(world: &World, url: &str) -> ApplicationBuilder {
     let (connection, _) = database();
@@ -558,17 +564,16 @@ impl Own {
         with_this_package(host(world, url)).create()
     }
 
-    /// The same as it is served: in the environment `testing` a change of the admin's is a part of a test's transaction.
+    /// The same as it is served: in the environment `testing` a change of the admin's is a part of a test's transaction,
+    /// and with `APP_DEBUG` people are shown more of an error than its status.
     pub fn served(world: &World, url: &str) -> Application {
-        with_this_package(host(world, url).with_env("APP_ENV", "staging")).create()
+        with_this_package(in_production(world, url)).create()
     }
 
     /// And with no more than `connections` to its database.
     #[allow(dead_code)]
     pub fn served_with(world: &World, url: &str, connections: &str) -> Application {
-        let host = host(world, url).with_env("APP_ENV", "staging");
-
-        with_this_package(host.with_env("DB_MAX_CONNECTIONS", connections)).create()
+        with_this_package(in_production(world, url).with_env("DB_MAX_CONNECTIONS", connections)).create()
     }
 
     /// Takes it away, once `app` has let go of it.

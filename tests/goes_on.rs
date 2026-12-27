@@ -586,7 +586,7 @@ async fn whoever_is_held_and_presses_a_button_takes_nobodys_connection() -> lara
         assert!(took.iter().all(|took| *took < 2_000), "somebody else waited: {took:?}");
         assert!(waited.as_millis() < 4_500, "they are told late: {waited:?}");
         assert!(signed_in.as_millis() < 2_000, "they wait for nothing: {signed_in:?}");
-        assert!(pressed.iter().all(|status| *status == 503), "{pressed:?}");
+        assert!(pressed.iter().all(|status| *status == 422), "{pressed:?}");
 
         // Nothing was used up, and what was begun is there still.
         let codes = tabs[0].press("confirm", confirms).await.card().codes();
@@ -872,9 +872,9 @@ async fn whoever_is_held_and_takes_something_away_is_told_so() -> laravel::Resul
             "somebody else waited: {others:?}"
         );
         for (status, answer, took) in &pressed {
-            assert_eq!(*status, 503, "{answer}");
+            assert_eq!(*status, 422, "{answer}");
             assert!(
-                answer.contains("something else is changing this person's account"),
+                answer.contains("Nothing was changed: something else is changing this person's account"),
                 "{answer}"
             );
             assert!(*took < 4_500, "they are told late: {took}");

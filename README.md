@@ -319,8 +319,8 @@ Old codes and old counts go fifty at a time, with the next code that is sent and
 holds is left for the next time. MariaDB before 10.6 can't pass over one, and leaves the other old ones for the next time
 too. When the settings name a role that must use a code, the address of each of its people is noted; of somebody whose
 account something holds then, it is noted as it is once that is through. That is tried for ten seconds, and a line in the
-log says how many are left out. On a MariaDB before 10.6 it isn't tried again, and up to 500 are left out for one who is
-held: save the settings again when the log says so. None of this waits for anybody.
+log says how many are left out. On a MariaDB before 10.6 it isn't tried again, and one account that something holds, whoever's
+it is, can leave out everybody of the role: save the settings again when the log says so. None of this waits for anybody.
 
 Deleting a user takes their rows along, in the same transaction, when the application deletes them as a model
 (`delete()`, `destroy()`), as the Users screen does. What they do at that same moment is written before it and removed,

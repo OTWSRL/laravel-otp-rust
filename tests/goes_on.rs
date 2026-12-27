@@ -790,6 +790,153 @@ async fn a_reset_sees_the_address_that_is_changed_meanwhile() -> laravel::Result
     own.drop(&app).await
 }
 
+/// The same for what takes a way, the backup codes or the remembered browsers away, and for a manager's reset. The admin
+/// waits for the account with a connection and one of the few places for such changes, so these ask whether it is held
+/// before that.
+#[laravel::test]
+async fn whoever_is_held_and_takes_something_away_is_told_so() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_taken_away").await?;
+    let app = Own::served_with(&world, &own.url, "5");
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        let (ada, hal) = (account("Ada", "administrator").await?, account("Hal", "editor").await?);
+        let gus = account("Gus", "editor").await?;
+        let mut hals = Browser::new(&app);
+        hals.sign_in(&hal).await;
+        sets_up_email(&mut hals, &world).await;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&gus).await;
+        let (_, backups) = sets_up_an_app(&mut browser).await;
+        let mut tabs = Vec::new();
+        for backup in &backups[..3] {
+            let mut tab = Browser::new(&app);
+            tab.sign_in(&gus).await.assert_redirect_to(CODE);
+            tab.type_code("backup", backup).await.assert_redirect_to("/admin");
+            tabs.push(tab);
+        }
+        let mut manager = Browser::new(&app);
+        manager.sign_in(&ada).await.assert_redirect_to("/admin");
+        let reset = format!("/admin/users/{}/sections/two_step/reset", gus.id);
+
+        let mut goes_on = db::begin().await?;
+        let of = db::table("accounts").filter(db::col("id").eq(gus.id));
+        goes_on
+            .scope(async |_| of.update(db::values! { name: "Gus" }).await)
+            .await?;
+        let took = async |pressed: std::pin::Pin<Box<dyn Future<Output = Pressed> + '_>>| {
+            let began = Instant::now();
+            let pressed = pressed.await;
+
+            (pressed.status, pressed.answer.to_string(), began.elapsed().as_millis())
+        };
+        let [first, second, third] = &mut tabs[..] else {
+            panic!("three tabs")
+        };
+        let pressed = futures_util::future::join_all([
+            took(Box::pin(first.press_with_password("remove", json!({ "way": "app" })))),
+            took(Box::pin(second.press("new_codes", json!({})))),
+            took(Box::pin(third.press("forget", json!({})))),
+            took(Box::pin(manager.press_at_with_password(&reset, json!({})))),
+        ]);
+        let another = async {
+            let mut took = Vec::new();
+            for _ in 0..3 {
+                laravel::task::sleep(500.milliseconds()).await;
+                let began = Instant::now();
+                let mut browser = Browser::new(&app);
+                world.sent();
+                browser.sign_in(&hal).await.assert_redirect_to(CODE);
+                browser
+                    .type_code("email", &world.code())
+                    .await
+                    .assert_redirect_to("/admin");
+                took.push(began.elapsed().as_millis());
+                app.travel(2.minutes());
+            }
+
+            took
+        };
+        // Longer than whoever presses one of them is told to wait, and than the admin would.
+        let lets_go = async {
+            laravel::task::sleep(6.seconds()).await;
+            goes_on.rollback().await
+        };
+        let (pressed, others, let_go) = futures_util::future::join3(pressed, another, lets_go).await;
+        let_go?;
+        assert!(
+            others.iter().all(|took| *took < 2_000),
+            "somebody else waited: {others:?}"
+        );
+        for (status, answer, took) in &pressed {
+            assert_eq!(*status, 503, "{answer}");
+            assert!(
+                answer.contains("something else is changing this person's account"),
+                "{answer}"
+            );
+            assert!(*took < 4_500, "they are told late: {took}");
+        }
+        assert_eq!((rows("otp_methods").await?, rows("otp_backup_codes").await?), (2, 20));
+        third.press("forget", json!({})).await.card();
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
+/// Somebody is deleted by a plain statement, of which nothing tells this package, while the console resets them: what was
+/// left of them goes all the same.
+#[laravel::test]
+async fn a_reset_of_somebody_who_goes_meanwhile_leaves_nothing_of_them() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_reset_gone").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        let gus = account("Gus", "editor").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&gus).await;
+        sets_up_an_app(&mut browser).await;
+
+        let mut goes_on = db::begin().await?;
+        let of = db::table("accounts").filter(db::col("id").eq(gus.id));
+        goes_on.scope(async |_| of.delete().await).await?;
+        let named = format!("otp:reset {}", gus.id);
+        let resets = app.command(&named);
+        let lets_go = async {
+            laravel::task::sleep(1.seconds()).await;
+            goes_on.commit().await
+        };
+        let (reset, let_go) = futures_util::future::join(async { resets.await }, lets_go).await;
+        let_go?;
+        let said = format!("{} {}", reset.output(), reset.error_output());
+        assert!(said.contains("who is gone, was removed"), "{said}");
+        reset.assert_exit_code(0);
+        for table in [
+            "otp_methods",
+            "otp_backup_codes",
+            "otp_people",
+            "otp_browsers",
+            "otp_codes",
+        ] {
+            assert_eq!(rows(table).await?, 0, "{table}");
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
 /// A role is named while the application holds one of its people for longer than that person is tried, on a site with few
 /// connections. The settings are saved at once, and others go on saving their profiles.
 #[laravel::test]
@@ -846,6 +993,82 @@ async fn whoever_is_held_as_a_role_is_named_keeps_no_other_change_waiting() -> l
         }
 
         panic!("Eli isn't noted");
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
+/// MariaDB before 10.6 doesn't know the words that leave out whoever is held, and says no more than that somebody is. It
+/// may be set up to undo all of a change then, as PostgreSQL does. The others are noted all the same. The words are refused
+/// here in the server's place, as that one refuses them.
+#[laravel::test]
+async fn a_server_that_leaves_nobody_out_keeps_the_others_from_nothing() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_named_old").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut editors = Vec::new();
+        for name in ["Bo", "Cy", "Eli", "Flo", "Gus", "Hal", "Ivy"] {
+            editors.push(account(name, "editor").await?.id);
+        }
+        let held = editors[2];
+        let mut adas = Browser::new(&app);
+        adas.sign_in(&ada).await.assert_redirect_to("/admin");
+
+        let refused = db::table("nowhere").count().await;
+        let refused = refused.expect_err("there is no such table");
+        let mut unknown = refused
+            .downcast_ref::<db::DatabaseError>()
+            .and_then(db::DatabaseError::as_server_error)
+            .expect("the server's own error")
+            .clone();
+        unknown.mysql_errno = Some(1064);
+        db::manager().before_executing(move |query| {
+            if query.sql.contains("skip locked") {
+                return Err(db::DatabaseError::Database(unknown.clone()).into());
+            }
+
+            Ok(())
+        });
+        let mut goes_on = db::begin().await?;
+        let of = db::table("accounts").filter(db::col("id").eq(held));
+        goes_on
+            .scope(async |_| of.update(db::values! { name: "Eli" }).await)
+            .await?;
+        let editor = role("editor").await?;
+        let began = Instant::now();
+        saves(&mut adas, &[("roles", &editor)]).await;
+        let noted = async || {
+            let noted = db::table("otp_people").filter(db::col("address").is_not_null());
+
+            noted.order_by(db::col("user_id").asc()).pluck::<i64>("user_id").await
+        };
+        let others: Vec<i64> = editors.iter().copied().filter(|one| *one != held).collect();
+        while noted().await? != others {
+            assert!(
+                began.elapsed().as_millis() < 3_000,
+                "{:?} of {others:?}",
+                noted().await?
+            );
+            laravel::task::sleep(50.milliseconds()).await;
+        }
+        goes_on.rollback().await?;
+        while noted().await? != editors {
+            assert!(
+                began.elapsed().as_millis() < 8_000,
+                "{:?} of {editors:?}",
+                noted().await?
+            );
+            laravel::task::sleep(50.milliseconds()).await;
+        }
+
+        Ok::<_, laravel::Error>(())
     })
     .await?;
 

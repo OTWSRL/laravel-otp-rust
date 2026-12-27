@@ -654,6 +654,39 @@ def somebody_who_would_stay(rounds):
             check(left == 0, f"{left} rows of {table} are left of somebody who is gone")
 
 
+def is_running(pid):
+    """One that ended and that nobody has asked for yet is there as a zombie."""
+    state = subprocess.run(["ps", "-o", "stat=", "-p", pid], capture_output=True, text=True).stdout.strip()
+
+    return state != "" and not state.startswith("Z")
+
+
+def a_stop_while_somebody_is_held(_):
+    """The second copy is told to stop while it tries again and again to note the address of somebody whom the
+    application holds. It stops soon, and its log says that one isn't noted. There is no second copy after it."""
+    admin = Browser(1)
+    admin.sign_in("ada-chromium@example.test")
+    _, user = CROWD.person()
+    sql(f"delete from otp_people where user_id = {user}")
+    role = sql("select id from roles where name = 'editor'")[0]
+    seen = options(admin, SETTINGS)
+    held = hold(f"accounts where id = {user}", 14)
+    saves(admin, SETTINGS, seen, roles=role)
+    time.sleep(1.2)
+    copy = subprocess.run(["lsof", "-nP", "-iTCP:8982", "-sTCP:LISTEN", "-t"], capture_output=True, text=True)
+    pid = copy.stdout.split()[0]
+    began = time.monotonic()
+    subprocess.run(["kill", pid], check=True)
+    while is_running(pid) and time.monotonic() - began < 20:
+        time.sleep(0.05)
+    took = time.monotonic() - began
+    check(took < 4, f"it stopped after {took:.1f} s")
+    log = (HERE / "target" / "races-8982.log").read_text(errors="replace")
+    check("the address of 1 of its people isn't noted" in log, "the log doesn't say that somebody isn't noted")
+    held.terminate()
+    held.wait()
+
+
 ROUNDS = [
     ("a code of an app, five times at once", a_code_of_an_app, 5),
     ("a backup code, five times at once", a_backup_code, 5),
@@ -676,6 +709,8 @@ if DATABASE != "sqlite":
         ("a last way beside the rule that needs it", the_last_way_beside_the_rule_that_needs_it, 3),
         ("a first code beside another address", a_first_code_beside_another_address, 8),
         ("somebody who would stay", somebody_who_would_stay, 2),
+        # The last one: the second copy is gone after it.
+        ("a stop while somebody is held", a_stop_while_somebody_is_held, 1),
     ]
 # Words of the names of some, for a run of those alone.
 ONLY = sys.argv[2:]

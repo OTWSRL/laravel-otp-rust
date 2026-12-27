@@ -735,6 +735,7 @@ async fn remove(act: &Act) -> laravel::Result<Answer> {
     let state = store::state(user, None).await?;
     let last = may_go_without(act, &state).await?;
     let (email, name, taken) = (person.email().to_owned(), label.clone(), way.clone());
+    store::is_free(person).await?;
     let removed = act
         .change(async move {
             let removed = store::remove(user, &taken, last, &state.rules).await?;
@@ -760,6 +761,7 @@ async fn remove(act: &Act) -> laravel::Result<Answer> {
 async fn new_codes(act: &Act) -> laravel::Result<Answer> {
     let person = act.about().person();
     let (user, email) = (engine::key(person)?, person.email().to_owned());
+    store::is_free(person).await?;
     let made = act
         .change(async move {
             let made = store::new_backup_codes(user).await?;
@@ -785,7 +787,9 @@ async fn new_codes(act: &Act) -> laravel::Result<Answer> {
 }
 
 async fn forget(act: &Act) -> laravel::Result<Answer> {
-    let user = engine::key(act.about().person())?;
+    let person = act.about().person();
+    let user = engine::key(person)?;
+    store::is_free(person).await?;
     act.change(async move { store::forget_browsers(user).await }).await?;
 
     Ok(Answer::done("Every browser is asked for a code again."))
@@ -795,6 +799,7 @@ async fn forget(act: &Act) -> laravel::Result<Answer> {
 async fn reset(act: &Act) -> laravel::Result<Answer> {
     let person = act.about().person();
     let (user, email) = (engine::key(person)?, person.email().to_owned());
+    store::is_free(person).await?;
     act.change(async move {
         for (to, change) in crate::reset::reset(user, &email).await?.told() {
             email::tell(user, to, change).await?;

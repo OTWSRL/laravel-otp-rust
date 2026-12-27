@@ -3,6 +3,9 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use common::*;
 use laravel::db::{self, col};
 use laravel::time::ToSpan;
@@ -331,6 +334,53 @@ async fn a_right_code_among_many_at_once_is_none() -> laravel::Result<()> {
             let inside = next.get("/admin").await.status().as_u16() == 200;
             assert_eq!(inside, is_let_in, "{before} before, {meanwhile} by then");
         }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The fifth wrong code is counted, and before their owner is told of it something begins to change the account. The code
+/// is wrong all the same, whoever typed it hears no more than that, and the next wrong one tells the owner.
+#[laravel::test]
+async fn a_wrong_code_is_one_whether_or_not_its_owner_can_be_told() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        sets_up_an_app(&mut browser).await;
+        world.told(1).await;
+        app.travel(61.seconds());
+        guesses(&app, &ada, "app", 4).await?;
+
+        let is_held = Arc::new(AtomicBool::new(true));
+        let held = Arc::clone(&is_held);
+        db::manager().before_executing(move |query| {
+            // What asks whether it is time to tell them comes behind the account, and finds it held.
+            if query.sql.contains("told_at") && held.load(Ordering::SeqCst) {
+                return Err(laravel::Error::new(503, otwdesign_admin::Held));
+            }
+
+            Ok(())
+        });
+        laravel::cache::flush().await?;
+        let mut thief = Browser::new(&app);
+        thief.sign_in(&ada).await.assert_redirect_to(CODE);
+        let answer = thief.type_code("app", "000000").await;
+        answer.assert_redirect_to(CODE);
+        assert!(said(answer).contains("isn't right"), "{}", said(answer));
+        assert_eq!(wrong(&ada).await?, [5]);
+        world.told(0).await;
+
+        is_held.store(false, Ordering::SeqCst);
+        app.travel(16.minutes());
+        guesses(&app, &ada, "app", 1).await?;
+        assert_eq!(
+            world.told(1).await[0].subject,
+            "[Acme] Somebody typed wrong codes for your account"
+        );
 
         Ok(())
     })

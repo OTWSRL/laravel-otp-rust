@@ -56,9 +56,10 @@ done
 status=0
 python3 -I tests/races.py "$database" "$@" || status=$?
 # An answer that was an error is one the log explains. But for one: the framework counts a sign-in in its cache table,
-# where MySQL may end one of two that count the same thing at once. That one is refused, and nobody is let in by it.
+# where MySQL may end one of two that count the same thing at once. That one is refused, and nobody is let in by it. And
+# but for the one line the last round is about.
 if grep -hE ' ERROR ' target/races-8981.log target/races-8982.log |
-    grep -vE 'Deadlock found.*SQL: insert ignore into `cache`'; then
+    grep -vE 'Deadlock found.*SQL: insert ignore into `cache`|the address of 1 of its people isn.t noted'; then
     echo "The copies logged the errors above on $database." >&2
     status=1
 fi

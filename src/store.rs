@@ -204,9 +204,11 @@ pub(crate) async fn hold_unread() -> laravel::Result<()> {
 /// sign-in, when a set-up begins. It holds the settings' row, which every other change here waits for.
 pub(crate) const A_CHANGE_TAKES: u16 = 5;
 
-/// How long something about somebody whose account is held is tried again, and how long after each time.
+/// How long something about somebody whose account is held is tried again, and how long after each time, in
+/// milliseconds: so many, and up to as many more. Two that are in each other's way don't come back at the same moment.
 const TRIED_FOR: Duration = Duration::from_secs(3);
-const TRIED_EVERY_MS: i64 = 100;
+const TRIED_AFTER: u32 = 40;
+const OR_LATER: u32 = 120;
 
 /// Does `change`, and does it again for a while when it found somebody's account held ([`Held`]). It holds nothing
 /// between the times, no connection either.
@@ -215,7 +217,9 @@ pub(crate) async fn tried<T, F: Future<Output = laravel::Result<T>>>(change: imp
     loop {
         match change().await {
             Err(error) if error.is::<Held>() && began.elapsed() < TRIED_FOR => {
-                laravel::task::sleep(TRIED_EVERY_MS.milliseconds()).await;
+                // The last digits of a clock: another each time.
+                let uneven = began.elapsed().subsec_micros() % OR_LATER;
+                laravel::task::sleep(i64::from(TRIED_AFTER + uneven).milliseconds()).await;
             }
             ended => return ended,
         }
@@ -271,6 +275,13 @@ where
         }
     })
     .await
+}
+
+/// Fails with [`Held`] when something else holds `person`'s account for as long as is tried. It is asked in front of a change
+/// that is made through the admin, which waits for the account with a connection, and a place of the few there are: whoever
+/// is held would wait so for as long as that takes, and hear nothing of why.
+pub(crate) async fn is_free(person: &Person) -> laravel::Result<()> {
+    about(person, || async { Ok(()) }).await.map(drop)
 }
 
 /// Stores the settings, and gives the rules there were and there are. Inside the admin's transaction

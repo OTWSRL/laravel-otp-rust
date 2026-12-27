@@ -107,10 +107,7 @@ impl<U: AdminUser> Command for Reset<U> {
                 ));
                 return Ok(1);
             }
-            Did::Gone => {
-                console.error("They were deleted meanwhile. Nothing was changed.");
-                return Ok(1);
-            }
+            Did::Gone => return left_behind(id, console).await,
         };
         if was.by_mail {
             console.info(

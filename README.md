@@ -57,9 +57,10 @@ Three things of the application's are needed:
   doesn't hold them back. In a queue each job waits for those before it, so a flood of queued mails does. **Where a page
   of yours queues mails for strangers, give them a queue of their own:** `OTP_QUEUE=notices`, and a worker that looks
   there first, `cargo run -- queue:work --queue=notices,default`. Without a worker for it nobody is told anything.
-  With `database`, that takes the framework's `jobs` tables and a worker (`cargo run -- queue:work`). Codes don't wait
-  for a worker: they are sent at once. With `sync`, the mail is sent while nobody waits for it, and one that is on its way
-  when the application stops is lost.
+  With `database`, that takes the framework's `jobs` tables and a worker (`cargo run -- queue:work`); on MariaDB that
+  queue of the framework's needs 10.6, and an older one needs another queue, such as Redis. Codes don't wait for a worker:
+  they are sent at once. With `sync`, the mail is sent while nobody waits for it, and one that is on its way when the
+  application stops is lost.
 
 **And one thing of its pages.** A page of the application's own where a signed-in person changes the address or the
 password of their account asks first whether the session passed the second step: whoever has only the password can open
@@ -300,6 +301,9 @@ wait.
 
 ## What is stored
 
+On SQLite, PostgreSQL, MySQL and MariaDB. The framework asks for MySQL 8.0.19 (its own `upsert`, which its sessions in the
+database go through) and MariaDB 10.5.
+
 Seven tables: `otp_settings`, `otp_methods` (which ways, an app's secret encrypted with `APP_KEY`, an address somebody
 named for a channel), `otp_backup_codes`, `otp_codes`, `otp_browsers`, `otp_people` (the address of the account that a code
 proved, whether a manager typed the one it has, how many changes were made this hour, when they were told of wrong codes)
@@ -311,8 +315,7 @@ for the limits.
 Old codes and old counts go fifty at a time, with the next code that is sent and the next wrong one, and one that something
 holds is left for the next time. So is somebody whose account something holds when the settings name a role of theirs: the
 others' addresses are noted, and theirs is tried again. MariaDB before 10.6 can't pass over what is held: there both wait
-for it, up to five seconds at a time. (The framework's own `database` queue asks for the same, and doesn't work with one
-that old: mail that waits in a queue needs another there, such as Redis.)
+for it, up to five seconds at a time.
 
 Deleting a user takes their rows along, in the same transaction, when the application deletes them as a model
 (`delete()`, `destroy()`), as the Users screen does. What they do at that same moment is written before it and removed,

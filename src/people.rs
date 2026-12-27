@@ -249,49 +249,34 @@ fn note_later<U: AdminUser>(held: Vec<Person>, since: Instant, first: Option<tra
 fn not_noted(many: usize) -> String {
     format!(
         "Two-step sign-in: a role must use a code now, and the address of {many} of its people isn't noted, because \
-         something else holds their accounts. Until they signed in with a code, or the settings are saved again, their \
-         codes go where their account says"
+         something else holds their accounts, or one of them where the database can't leave out that one. Until they \
+         signed in with a code, or the settings are saved again, their codes go where their account says"
     )
 }
 
 /// Notes the address of each of `people` who has none noted, and gives those who weren't to be had.
-///
-/// MariaDB before 10.6 can't leave out those who are held, and says no more than that somebody is. There the others are
-/// found by halves, for as long as one change has, and each half is a change of its own: a server may be set up to undo all
-/// of one that found somebody held.
 async fn noted<U: AdminUser>(people: Vec<Person>) -> Vec<Person> {
-    let until = Instant::now() + Duration::from_secs(store::A_CHANGE_TAKES.into());
-    let (mut parts, mut left) = (vec![people], Vec::new());
-    while let Some(mut people) = parts.pop() {
-        if Instant::now() >= until {
-            left.extend(people);
-            continue;
+    let some = people.clone();
+    let notes = change_within(store::A_CHANGE_TAKES, async move { note_these::<U>(&some).await });
+    match notes.await {
+        Ok(held) => {
+            let is_held = |person: &Person| engine::key(person).is_ok_and(|user| held.contains(&user));
+
+            people.into_iter().filter(is_held).collect()
         }
-        let some = people.clone();
-        let notes = change_within(store::A_CHANGE_TAKES, async move { note_these::<U>(&some).await });
-        match notes.await {
-            Ok(held) => left.extend(
-                people
-                    .into_iter()
-                    .filter(|person| engine::key(person).is_ok_and(|user| held.contains(&user))),
-            ),
-            Err(error) if old::is_held(&error) => {
-                let half = people.split_off(people.len() / 2);
-                if people.is_empty() {
-                    left.extend(half);
-                } else {
-                    parts.extend([half, people]);
-                }
-            }
-            // The database may have ended it for another's sake.
-            Err(error) => {
-                tracing::warn!(%error, "Two-step sign-in: addresses are noted again, which weren't at first");
-                left.extend(people);
-            }
+        // Nobody is asked for again on such a server: each time that it refuses may cost a connection.
+        Err(error) if error.is::<Held>() => {
+            tracing::error!("{}", not_noted(people.len()));
+
+            Vec::new()
+        }
+        // The database may have ended it for another's sake.
+        Err(error) => {
+            tracing::warn!(%error, "Two-step sign-in: addresses are noted again, which weren't at first");
+
+            people
         }
     }
-
-    left
 }
 
 /// The same inside the change, and by their keys. It waits for nobody whose account something else holds, and holds the
@@ -304,7 +289,13 @@ async fn note_these<U: AdminUser>(people: &[Person]) -> laravel::Result<Vec<i64>
     let key = U::META.key.name();
     let accounts = reset::users::<U>()?.filter(col(key).is_in(held.iter().copied().collect::<Vec<_>>()));
     let there: Vec<U> = match accounts.clone().shared_lock().skip_locked().get().await {
-        Err(error) if old::is_unknown_to_the_server(&error) => accounts.clone().shared_lock().no_wait().get().await?,
+        // MariaDB before 10.6 says no more than that somebody is held.
+        Err(error) if old::is_unknown_to_the_server(&error) => {
+            match accounts.clone().shared_lock().no_wait().get().await {
+                Err(error) if old::is_held(&error) => return Err(Held.into()),
+                there => there?,
+            }
+        }
         there => there?,
     };
     let mut there: BTreeMap<i64, String> = there

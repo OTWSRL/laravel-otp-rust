@@ -3,8 +3,11 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use common::log::{keep_the_log, logged};
 use common::*;
 use laravel::db;
 use laravel::model::update;
@@ -1044,11 +1047,11 @@ async fn whoever_is_held_for_long_as_a_role_is_named_is_given_up() -> laravel::R
     own.drop(&app).await
 }
 
-/// MariaDB before 10.6 doesn't know the words that leave out whoever is held, and says no more than that somebody is. It
-/// may be set up to undo all of a change then, as PostgreSQL does. The others are noted all the same. The words are refused
-/// here in the server's place, as that one refuses them.
+/// MariaDB before 10.6 doesn't know the words that leave out whoever is held, and says no more than that somebody is. The
+/// settings are saved then, nobody is asked for a second time, and the log says how many aren't noted. The next save notes
+/// them. The words are refused here in the server's place, as that one refuses them.
 #[laravel::test]
-async fn a_server_that_leaves_nobody_out_keeps_the_others_from_nothing() -> laravel::Result<()> {
+async fn a_server_that_leaves_nobody_out_is_asked_once() -> laravel::Result<()> {
     if database().0 == "sqlite" {
         return Ok(());
     }
@@ -1057,12 +1060,12 @@ async fn a_server_that_leaves_nobody_out_keeps_the_others_from_nothing() -> lara
     let app = Own::served(&world, &own.url);
     app.command("migrate --force").await.assert_exit_code(0);
     app.scope(async || {
+        keep_the_log();
         let ada = account("Ada", "administrator").await?;
         let mut editors = Vec::new();
-        for name in ["Bo", "Cy", "Eli", "Flo", "Gus", "Hal", "Ivy"] {
+        for name in ["Bo", "Cy", "Eli"] {
             editors.push(account(name, "editor").await?.id);
         }
-        let held = editors[2];
         let mut adas = Browser::new(&app);
         adas.sign_in(&ada).await.assert_redirect_to("/admin");
 
@@ -1074,44 +1077,38 @@ async fn a_server_that_leaves_nobody_out_keeps_the_others_from_nothing() -> lara
             .expect("the server's own error")
             .clone();
         unknown.mysql_errno = Some(1064);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let asks = Arc::clone(&asked);
         db::manager().before_executing(move |query| {
             if query.sql.contains("skip locked") {
+                asks.fetch_add(1, Ordering::SeqCst);
+
                 return Err(db::DatabaseError::Database(unknown.clone()).into());
             }
 
             Ok(())
         });
         let mut goes_on = db::begin().await?;
-        let of = db::table("accounts").filter(db::col("id").eq(held));
+        let of = db::table("accounts").filter(db::col("id").eq(editors[1]));
         goes_on
-            .scope(async |_| of.update(db::values! { name: "Eli" }).await)
+            .scope(async |_| of.update(db::values! { name: "Cy" }).await)
             .await?;
         let editor = role("editor").await?;
-        let began = Instant::now();
         saves(&mut adas, &[("roles", &editor)]).await;
         let noted = async || {
             let noted = db::table("otp_people").filter(db::col("address").is_not_null());
 
             noted.order_by(db::col("user_id").asc()).pluck::<i64>("user_id").await
         };
-        let others: Vec<i64> = editors.iter().copied().filter(|one| *one != held).collect();
-        while noted().await? != others {
-            assert!(
-                began.elapsed().as_millis() < 3_000,
-                "{:?} of {others:?}",
-                noted().await?
-            );
-            laravel::task::sleep(50.milliseconds()).await;
-        }
+        laravel::task::sleep(1_500.milliseconds()).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(noted().await?, [0_i64; 0]);
+        assert_eq!(logged("the address of 3 of its people isn't noted").len(), 1);
+
+        // As the log says it: the settings are saved again.
         goes_on.rollback().await?;
-        while noted().await? != editors {
-            assert!(
-                began.elapsed().as_millis() < 8_000,
-                "{:?} of {editors:?}",
-                noted().await?
-            );
-            laravel::task::sleep(50.milliseconds()).await;
-        }
+        saves(&mut adas, &[("roles", &editor)]).await;
+        assert_eq!(noted().await?, editors);
 
         Ok::<_, laravel::Error>(())
     })

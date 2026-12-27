@@ -338,10 +338,7 @@ other rows. A change to an address begins at `otp_people`. A code is used by an 
 
 `tests/queries.rs` holds the statements and the page data.
 
-A code that is sent or that is right is a change, and one of those that the application can spare connections for. Where
-something of the application's hangs after as many changes as that (six with ten connections, one with five or fewer), whoever
-signs in with a code is told after five seconds that nothing was changed, and gets in once that is through or this copy
-of the application was started again. Sign-ins without a code go on. The admin's README has the table, beside `DB_MAX_CONNECTIONS`.
+A code that is sent or typed is a change of its own, which the database server ends after five seconds.
 
 ## Not in this version
 

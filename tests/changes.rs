@@ -122,6 +122,28 @@ async fn a_session_from_before_makes_no_change_of_another_package() -> laravel::
         trusted.post("/admin/logout", &[]).await.assert_guest();
         trusted.sign_in(&ada).await.assert_authenticated_as(&ada);
         assert_eq!(saves(&mut trusted).await, 200);
+        // Only this one, only for whom it is remembered, and only until its time is over.
+        let row = || db::table("otp_browsers");
+        assert_eq!(row().count().await?, 1);
+        let (as_it_is, over) = (
+            row().value::<laravel::time::Timestamp>("expires_at").await?,
+            laravel::now().timestamp(),
+        );
+        let hash: Option<String> = row().value("browser_hash").await?;
+        for made in [
+            db::values! { browser_hash: "0".repeat(64) },
+            db::values! { user_id: eves.id },
+            db::values! { expires_at: over },
+        ] {
+            row().update(made).await?;
+            assert_eq!(saves(&mut trusted).await, 401);
+            row()
+                .update(db::values! { browser_hash: hash.clone(), user_id: ada.id, expires_at: as_it_is })
+                .await?;
+            trusted.post("/admin/logout", &[]).await.assert_guest();
+            trusted.sign_in(&ada).await.assert_authenticated_as(&ada);
+            assert_eq!(saves(&mut trusted).await, 200);
+        }
         hers.press("forget", json!({})).await.card();
         assert_eq!(saves(&mut trusted).await, 401);
         trusted.get("/admin").await.assert_redirect_to(CODE);

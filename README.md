@@ -94,7 +94,9 @@ used. So there are ten changes an hour, and an eleventh is refused: a flood of m
 
 **When they sign in**, the code page asks for a code of the first way they have: the app, then a channel they named an
 address for, then email. The others are a button away. Sessions that are open elsewhere when somebody sets a way up are
-asked within a quarter of an hour, and before any change they make.
+asked within a quarter of an hour, and before any change to users, roles, settings or their own Profile. Until then such a
+session still saves posts, pages and files. Somebody who sets a way up because their password is known elsewhere sets a new
+password first: that ends every other session at once.
 
 "Remember Me" remembers the whole sign-in, code included, for as long as the framework keeps it, whatever the settings
 say about remembering a browser. It ends with a new password, and whenever browsers are asked again: "Forget them" on

@@ -131,7 +131,7 @@ test('email is set up, sends a code at the sign-in, and remembers a browser wher
     await page.goto('/admin/profile');
     await expect(section(page)).toContainText("1 browser doesn't ask you for a code.");
     await section(page).getByRole('button', { name: 'Forget it' }).click();
-    await expect(section(page).getByRole('status')).toContainText('Every browser is asked for a code again.');
+    await expect(section(page).getByRole('status')).toContainText('Every browser is asked for a code at its next sign-in.');
 
     // This one too, before it takes anything away: it was let in without a code.
     await row(page, 'Email').getByRole('button', { name: 'Remove' }).click();

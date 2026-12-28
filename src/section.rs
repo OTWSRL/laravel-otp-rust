@@ -359,7 +359,9 @@ async fn managed_card(about: &About, state: &State) -> laravel::Result<Card> {
         .text(
             "A reset is for somebody who can't get a code any more. It takes their ways, their backup codes and their \
              remembered browsers away, and tells them by email. Where their role must use a code, email is how they get \
-             one after it: while mail doesn't arrive, a reset keeps them out.",
+             one after it: while mail doesn't arrive, a reset keeps them out. Wherever they are signed in now they stay \
+             signed in. If somebody else may be signed in as them, give them a new password too: that signs out every \
+             browser of theirs.",
         )
         .buttons([Button::new("reset", "Reset two-step sign-in").removes()]))
 }
@@ -793,7 +795,10 @@ async fn forget(act: &Act) -> laravel::Result<Answer> {
     store::is_free(person).await?;
     act.change(async move { store::forget_browsers(user).await }).await?;
 
-    Ok(Answer::done("Every browser is asked for a code again."))
+    Ok(Answer::done(
+        "Every browser is asked for a code at its next sign-in. Those that are signed in now stay signed in: a new \
+         password signs out all but this one.",
+    ))
 }
 
 /// A manager's reset of somebody who can't get in any more.

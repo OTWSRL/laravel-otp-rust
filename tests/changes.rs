@@ -171,8 +171,8 @@ async fn before_it(account: &Account, signs_in: impl AsyncFnOnce()) -> laravel::
     of(1_000, account.id).await
 }
 
-/// "Every browser is asked for a code again" is said of those as well that stay signed in with Remember
-/// Me: after "Forget them", a manager's reset, a shorter time in the settings and a first way.
+/// "Every browser is asked for a code at its next sign-in" is said of those as well that Remember Me signs in again:
+/// after "Forget them", a manager's reset, a shorter time in the settings and a first way.
 #[laravel::test]
 async fn whatever_asks_everybody_again_ends_remember_me_too() -> laravel::Result<()> {
     let world = World::default();
@@ -278,6 +278,61 @@ async fn whatever_asks_everybody_again_ends_remember_me_too() -> laravel::Result
         let passes = remembers(Some(&key)).await;
         hers.press_with_password("remove", json!({ "way": "app" })).await.card();
         comes_back(&app, &passes).await.assert_redirect_to(CODE);
+
+        Ok(())
+    })
+    .await
+}
+
+/// What "Forget them" answers, and the section on Edit User says: whoever is signed in stays so, a session that typed a code
+/// among them, and a new password signs out every browser but the one it is set in.
+#[laravel::test]
+async fn a_session_that_typed_a_code_stays_until_a_new_password() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let ben = account("Ben", "administrator").await?;
+        settings(&json!({ "remember_days": "30" })).await?;
+        let mut manager = Browser::new(&app);
+        manager.sign_in(&ben).await;
+        let mut hers = Browser::new(&app);
+        hers.sign_in(&ada).await;
+        let (key, _) = sets_up_an_app(&mut hers).await;
+        // A code counts once.
+        app.travel(61.seconds());
+        let mut elsewhere = Browser::new(&app);
+        elsewhere.sign_in(&ada).await;
+        let code = app_shows(&key, 0);
+        let form = [("way", "app"), ("code", code.as_str()), ("trust", "1")];
+        elsewhere.post(CODE, &form).await.assert_authenticated_as(&ada);
+
+        let said = hers.press("forget", json!({})).await.said();
+        assert!(said.contains("Those that are signed in now stay signed in"), "{said}");
+        elsewhere.get("/admin/users").await.assert_ok();
+        let edit = format!("/admin/users/{}/edit", ada.id);
+        let card = manager.section(&edit).await;
+        let words = card.0.to_string();
+        assert!(
+            words.contains("they stay signed in") && words.contains("a new password too"),
+            "{words}"
+        );
+        let reset = format!("/admin/users/{}/sections/two_step/reset", ada.id);
+        manager.press_at_with_password(&reset, json!({})).await.card();
+        elsewhere.get("/admin/users").await.assert_ok();
+
+        let [new, old] = ["another-password-9", PASSWORD].map(|typed| serde_json::to_string(typed).unwrap());
+        let form = [
+            ("values[name]", "Ada"),
+            ("values[email]", ada.email.as_str()),
+            ("values[password]", new.as_str()),
+            ("values[current_password]", old.as_str()),
+        ];
+        let saved = hers.send(app.put("/admin/profile").form(form)).await;
+        saved.assert_redirect_to("/admin/profile");
+        assert!(saved.session("errors").is_none(), "{:?}", saved.session("errors"));
+        hers.get("/admin/users").await.assert_ok();
+        elsewhere.get("/admin/users").await.assert_redirect_to("/admin/login");
 
         Ok(())
     })

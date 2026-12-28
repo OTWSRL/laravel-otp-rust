@@ -494,7 +494,7 @@ pub(crate) struct Gone {
     pub(crate) left: bool,
 }
 
-/// Removes all there is about somebody. Every browser of theirs is asked for a code again, if one is
+/// Removes all there is about somebody. Every browser of theirs is asked for a code at its next sign-in, if one is
 /// needed after it, and codes go to the address of their account as it is by then.
 pub(crate) async fn reset(user: i64) -> laravel::Result<Gone> {
     let gone = forget(user).await?;
@@ -686,7 +686,8 @@ async fn remembers(user: i64, browser: String, days: u16) -> laravel::Result<()>
     Ok(())
 }
 
-/// Every browser is asked again, one that stays signed in with "Remember Me" among them.
+/// Every browser is asked at its next sign-in, one that "Remember Me" signs in again among them. A session that is open
+/// and typed a code goes on: a new password ends it.
 pub(crate) async fn forget_browsers(user: i64) -> laravel::Result<()> {
     hold().await?;
     theirs(BROWSERS, user).delete().await?;

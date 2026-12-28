@@ -58,7 +58,7 @@ pub(crate) async fn proved(user: i64, address: &str) -> laravel::Result<()> {
     .await
 }
 
-/// From now on every browser of theirs is asked for a code, whatever it remembers.
+/// From now on every browser of theirs is asked for a code at its next sign-in, whatever it remembers.
 pub(crate) async fn ask_again(user: i64) -> laravel::Result<()> {
     write(values! { user_id: user, mark: secrets::mark()? }, ["mark"]).await
 }

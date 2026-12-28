@@ -106,6 +106,9 @@ and files, unless they have a way set up already.
 "Remember Me" remembers the whole sign-in, code included, for as long as the framework keeps it, whatever the settings
 say about remembering a browser. It ends with a new password, and whenever browsers are asked again: "Forget them" on
 Profile, a first way that is set up, the last one that is taken away, a manager's reset, and fewer days in the settings.
+None of these signs anybody out. A session that is open and once typed a code goes on until that sign-in ends, for changes
+too: a new password ends it, from Profile every other one and from Edit User every one of that person's. "Forget them" and
+the section on Edit User say so where it is pressed.
 A sign-in the application's own page remembered is asked for a code when it comes to the admin.
 
 **On Edit User**, whoever may change that person sees which ways they have, how many backup codes are left and how many
@@ -167,7 +170,7 @@ Users → Two-step sign-in, for people who manage users and hold `manage_two_ste
 | Roles that must use a code | None at first: it is up to each person. Somebody with such a role and no way of their own gets their codes by email |
 | Ways to get a code | A box for the app and one for each channel, all ticked |
 | A sent code works for | 5, 10 or 15 minutes. 10 at first |
-| Remember a browser | Never, or for 7, 30 or 90 days. Never at first. Fewer days than before ask every browser again, those with "Remember Me" too |
+| Remember a browser | Never, or for 7, 30 or 90 days. Never at first. Fewer days than before ask every browser again at its next sign-in, those with "Remember Me" too |
 | Codes an hour for setting a way up | 100 at first, for each channel, all people together. From half of them on, only people who had none this hour are sent one |
 
 While something else is changing or deleting somebody who has a remembered browser, such as an import of the application's in

@@ -352,6 +352,15 @@ async fn whoever_an_import_names_signs_in_meanwhile() -> laravel::Result<()> {
     own.drop(&app).await
 }
 
+/// Whether the server knows the words that leave out whoever is held. MariaDB before 10.6 doesn't, and one who is held keeps
+/// everybody of a role from being noted there until the settings are saved again.
+async fn can_leave_out_who_is_held() -> laravel::Result<bool> {
+    match db::table("accounts").shared_lock().skip_locked().exists().await {
+        Err(error) if error.to_string().contains("SQL syntax") => Ok(false),
+        asked => asked.map(|_| true),
+    }
+}
+
 /// The application gives somebody another address in a transaction that goes on, and an administrator says that one more
 /// role must use a code. Others sign in meanwhile, and once that is through the codes of whoever was changed go to the
 /// address they had.
@@ -409,8 +418,8 @@ async fn a_role_is_named_while_one_of_its_people_is_changed() -> laravel::Result
             }
             let those = db::table("otp_people").filter(db::col("user_id").eq(flo.id));
             assert_eq!(
-                those.count().await?,
-                1,
+                those.exists().await?,
+                can_leave_out_who_is_held().await?,
                 "one who is held keeps the others from being noted"
             );
             goes_on.commit().await?;
@@ -987,6 +996,10 @@ async fn whoever_is_held_as_a_role_is_named_keeps_no_other_change_waiting() -> l
         }
         goes_on.rollback().await?;
 
+        if !can_leave_out_who_is_held().await? {
+            // Nobody goes on with it there: the settings are saved again.
+            saves(&mut names, &[("roles", &editor)]).await;
+        }
         for _ in 0..30 {
             let noted = db::table("otp_people").filter(db::col("user_id").eq(eli.id));
             if noted.value::<Option<String>>("address").await?.flatten() == Some(eli.email.clone()) {
@@ -1063,7 +1076,7 @@ async fn a_server_that_leaves_nobody_out_is_asked_once() -> laravel::Result<()> 
         keep_the_log();
         let ada = account("Ada", "administrator").await?;
         let mut editors = Vec::new();
-        for name in ["Bo", "Cy", "Eli"] {
+        for name in ["Bo", "Cy", "Eli", "Flo"] {
             editors.push(account(name, "editor").await?.id);
         }
         let mut adas = Browser::new(&app);
@@ -1080,7 +1093,11 @@ async fn a_server_that_leaves_nobody_out_is_asked_once() -> laravel::Result<()> 
         let asked = Arc::new(AtomicUsize::new(0));
         let asks = Arc::clone(&asked);
         db::manager().before_executing(move |query| {
-            if query.sql.contains("skip locked") {
+            // Of these four alone: other tests ask for theirs meanwhile.
+            let of_these = ["(?, ?, ?, ?)", "($1, $2, $3, $4)"]
+                .iter()
+                .any(|ids| query.sql.contains(ids));
+            if of_these && query.sql.contains("skip locked") {
                 asks.fetch_add(1, Ordering::SeqCst);
 
                 return Err(db::DatabaseError::Database(unknown.clone()).into());
@@ -1103,7 +1120,7 @@ async fn a_server_that_leaves_nobody_out_is_asked_once() -> laravel::Result<()> 
         laravel::task::sleep(1_500.milliseconds()).await;
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert_eq!(noted().await?, [0_i64; 0]);
-        assert_eq!(logged("the address of 3 of its people isn't noted").len(), 1);
+        assert_eq!(logged("the address of 4 of its people isn't noted").len(), 1);
 
         // As the log says it: the settings are saved again.
         goes_on.rollback().await?;

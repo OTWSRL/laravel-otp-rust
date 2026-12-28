@@ -337,9 +337,10 @@ async fn note_these<U: AdminUser>(people: &[Person]) -> laravel::Result<Vec<i64>
 /// account has another: while nothing is protected, what the account says is as good. Were it kept, their
 /// codes would go to an address of long ago when a role of theirs is named.
 ///
-/// It is for the next sign-in when something else holds their account: nothing of this one hangs on it.
+/// It is for the next sign-in when something else holds their account, and when the admin asks inside a change of
+/// theirs, where this can't have one of its own: nothing of this one hangs on it.
 pub(crate) async fn needs_none(person: &Person, state: &store::State) -> laravel::Result<()> {
-    if !has_an_old_one(person, state) {
+    if !has_an_old_one(person, state) || db::in_transaction()? {
         return Ok(());
     }
     match store::about_now(person, forgets_the_address(engine::key(person)?)).await {

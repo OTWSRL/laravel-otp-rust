@@ -265,6 +265,42 @@ async fn an_address_that_was_noted_is_forgotten_while_the_password_is_enough() -
     .await
 }
 
+/// Whether somebody needs a code is asked again inside a change of theirs. What is noted of them is forgotten at another
+/// time then, and the change is made.
+#[laravel::test]
+async fn an_address_that_is_noted_still_is_in_no_changes_way() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        sets_up_email(&mut browser, &world).await;
+        browser
+            .press_with_password("remove", json!({ "way": "email" }))
+            .await
+            .card();
+        let mut asked_nothing = Browser::new(&app);
+        asked_nothing.sign_in(&ada).await.assert_authenticated_as(&ada);
+        // By a query, of which nobody is told.
+        let theirs = db::table("accounts").filter(col("id").eq(ada.id));
+        theirs.update(db::values! { email: "ada.two@example.test" }).await?;
+        assert_eq!(proved(&ada).await?.as_deref(), Some("ada@example.test"));
+
+        saves(&mut asked_nothing, &[("roles", "")])
+            .await
+            .assert_redirect_to(SETTINGS);
+        asked_nothing.press("start_app", json!({})).await.card();
+        assert_eq!(proved(&ada).await?.as_deref(), Some("ada@example.test"));
+        let now = as_it_is(&ada).await?;
+        Browser::new(&app).sign_in(&now).await.assert_authenticated_as(&now);
+        assert_eq!(proved(&ada).await?, None);
+
+        Ok(())
+    })
+    .await
+}
+
 /// The same for an address that was noted when a role was named, and with somebody who never opens the admin while
 /// their password is enough.
 #[laravel::test]

@@ -14,6 +14,7 @@ use laravel::model::update;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use serde_json::json;
+use spatie_permission::HasRoles;
 
 const TABLES: [&str; 6] = [
     "otp_people",
@@ -607,6 +608,77 @@ async fn whoever_is_held_and_presses_a_button_takes_nobodys_connection() -> lara
         Browser::new(&app).sign_in(&eli).await.assert_redirect_to("/admin");
         let noted = db::table("otp_people").filter(db::col("user_id").eq(eli.id));
         assert_eq!(noted.value::<Option<String>>("address").await?.flatten(), None);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
+/// A set-up that waits for its sender's account is begun, and called off, only for who still may once it is free: one that
+/// was begun would take the place of their own.
+#[laravel::test]
+async fn whoever_lost_their_role_during_the_wait_begins_and_ends_no_set_up() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_begins").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        let ada = account("Ada", "editor").await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await.assert_redirect_to("/admin");
+        browser.press("start_app", json!({})).await.card();
+        let theirs = db::table("otp_people").filter(db::col("user_id").eq(ada.id));
+        let begun = async || theirs.clone().value::<Option<String>>("begun").await;
+        let before = begun().await?;
+        assert!(matches!(before, Some(Some(_))));
+
+        for (action, values) in [
+            ("start_app", json!({})),
+            ("send", json!({ "way": "email" })),
+            ("back", json!({})),
+        ] {
+            for loses_it in [true, false] {
+                let mut other = db::begin().await?;
+                other
+                    .scope(async |_| {
+                        let account = db::table("accounts").filter(db::col("id").eq(ada.id));
+                        account.lock_for_update().value::<i64>("id").await?;
+                        if loses_it {
+                            ada.remove_role("editor").await?;
+                        }
+
+                        Ok::<_, laravel::Error>(())
+                    })
+                    .await?;
+                let ends = async {
+                    laravel::task::sleep(400.milliseconds()).await;
+
+                    other.commit().await
+                };
+                let began = Instant::now();
+                let (pressed, ended) = futures_util::future::join(browser.press(action, values.clone()), ends).await;
+                ended?;
+                assert!(began.elapsed().as_millis() >= 400, "{action} didn't wait");
+                if loses_it {
+                    assert_eq!(pressed.status, 403, "{action}");
+                    assert_eq!(begun().await?, before, "{action}");
+                    ada.assign_role("editor").await?;
+                } else {
+                    pressed.card();
+                    assert_ne!(begun().await?, before, "{action}");
+                    theirs
+                        .clone()
+                        .update(db::values! { begun: before.clone().flatten() })
+                        .await?;
+                }
+                app.travel(2.minutes());
+            }
+        }
 
         Ok::<_, laravel::Error>(())
     })

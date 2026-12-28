@@ -213,7 +213,7 @@ pub(crate) async fn hold_unread() -> laravel::Result<()> {
 }
 
 /// How long a change of this package's own has, in seconds, one that isn't made through the admin: at a
-/// sign-in, when a set-up begins. It holds the settings' row, which every other change here waits for.
+/// sign-in. It holds the settings' row, which every other change here waits for.
 pub(crate) const A_CHANGE_TAKES: u16 = 5;
 
 /// How long something about somebody whose account is held is tried again, and how long after each time, in

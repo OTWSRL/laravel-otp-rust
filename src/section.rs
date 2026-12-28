@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use laravel::time::ToSpan;
 use otwdesign_admin::mail::{Reach, reaches_people};
-use otwdesign_admin::{About, Act, Answer, Asks, Button, Card, Field, Invalid, Notice, Person, Section};
+use otwdesign_admin::{About, Act, Answer, Asks, Button, Card, Field, Invalid, Notice, Section};
 use qrcode::{Color, QrCode};
 use serde::{Deserialize, Serialize};
 
@@ -393,10 +393,14 @@ struct Begun {
 }
 
 /// Begins a set-up, in the place of any before it.
-async fn begin(person: &Person, way: &str, what: &str) -> laravel::Result<String> {
+async fn begin(act: &Act, way: &str, what: &str) -> laravel::Result<String> {
+    let person = act.about().person();
+    let user = engine::key(person)?;
+    store::is_free(person).await?;
+
     laravel::crypt::encrypt(&Begun {
-        name: people::begins(person).await?,
-        user: engine::key(person)?,
+        name: act.change(people::begins(user)).await?,
+        user,
         way: way.to_owned(),
         what: what.to_owned(),
         until: (store::now() + SETTING_UP_TAKES.minutes()).as_second(),
@@ -415,7 +419,8 @@ fn begun(act: &Act, user: i64, state: &State, way: &str) -> Option<Begun> {
 async fn back(act: &Act) -> laravel::Result<Answer> {
     let person = act.about().person();
     let user = engine::key(person)?;
-    store::about(person, || people::calls_off(user)).await?;
+    store::is_free(person).await?;
+    act.change(people::calls_off(user)).await?;
 
     Ok(Answer::default())
 }
@@ -452,7 +457,7 @@ async fn start_app(act: &Act) -> laravel::Result<Answer> {
         .buttons([
             Button::new("confirm_app", "Turn on")
                 .primary()
-                .with("begun", begin(person, APP, &secret).await?),
+                .with("begun", begin(act, APP, &secret).await?),
             Button::new("back", "Cancel"),
         ]);
 
@@ -589,7 +594,7 @@ async fn send(act: &Act) -> laravel::Result<Answer> {
     if let Err(refusal) = sent::send(person, letter).await? {
         return Ok(Answer::refused(Invalid::form(refusal)));
     }
-    let begun = begin(person, channel.id(), &address).await?;
+    let begun = begin(act, channel.id(), &address).await?;
     let card = Card::new()
         .text(format!(
             "We sent a code to {}. Enter it to turn this on.",

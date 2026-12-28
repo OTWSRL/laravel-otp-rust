@@ -63,13 +63,11 @@ pub(crate) async fn ask_again(user: i64) -> laravel::Result<()> {
     write(values! { user_id: user, mark: secrets::mark()? }, ["mark"]).await
 }
 
-/// Notes a set-up that begins, and names it. One that was begun before can't be finished any more.
-pub(crate) async fn begins(person: &Person) -> laravel::Result<String> {
-    let (user, name) = (engine::key(person)?, secrets::mark()?);
-    let begun = || write(values! { user_id: user, begun: &name }, ["begun"]);
-    if store::note(person, begun).await?.is_none() {
-        laravel::abort!(404);
-    }
+/// Notes a set-up that begins, and names it. One that was begun before can't be finished any more. Behind their account.
+pub(crate) async fn begins(user: i64) -> laravel::Result<String> {
+    let name = secrets::mark()?;
+    store::hold_unread().await?;
+    write(values! { user_id: user, begun: &name }, ["begun"]).await?;
 
     Ok(name)
 }

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use common::*;
 use laravel::db;
+use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use serde_json::json;
 
@@ -94,6 +95,55 @@ async fn it_costs_one_statement_at_a_sign_in_and_none_on_a_page() -> laravel::Re
     }
 
     Ok(())
+}
+
+/// A save of another package's, of somebody without a way and of somebody whose browser is remembered.
+#[laravel::test]
+async fn it_costs_no_statement_at_a_change_of_another_package() -> laravel::Result<()> {
+    let world = World::default();
+    let saved = async |app: &laravel::Application, browser: &mut Browser<'_>| {
+        let queries = Queries::listen();
+        browser.send(app.post("/admin/of-a-package")).await.assert_ok();
+
+        queries.take()
+    };
+    let app = without(&world).create();
+    let plain = app
+        .scope(async || {
+            let ada = account("Ada", "administrator").await?;
+            let mut browser = Browser::new(&app);
+            browser.sign_in(&ada).await;
+            browser.page("/admin").await;
+
+            Ok::<_, laravel::Error>(saved(&app, &mut browser).await)
+        })
+        .await?;
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        settings(&json!({ "remember_days": "30" })).await?;
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        browser.page("/admin").await;
+        let with_it = saved(&app, &mut browser).await;
+        assert_eq!(with_it.len(), plain.len(), "{with_it:#?}");
+
+        let (key, _) = sets_up_an_app(&mut browser).await;
+        app.travel(61.seconds());
+        let mut trusted = Browser::new(&app);
+        trusted.sign_in(&ada).await;
+        trusted
+            .post(CODE, &[("way", "app"), ("code", &app_shows(&key, 0)), ("trust", "1")])
+            .await;
+        trusted.post("/admin/logout", &[]).await;
+        trusted.sign_in(&ada).await.assert_authenticated_as(&ada);
+        trusted.page("/admin").await;
+        let remembered = saved(&app, &mut trusted).await;
+        assert_eq!(remembered.len(), plain.len(), "{remembered:#?}");
+
+        Ok(())
+    })
+    .await
 }
 
 #[laravel::test]

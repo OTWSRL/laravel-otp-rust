@@ -253,7 +253,8 @@ fn without_a_way(stand: &Stand, state: &State) -> &'static str {
         }
         (Stand::Free { required: true }, _) => "Your role must sign in with a code. Set up a way to get one.",
         _ => {
-            "Off: you sign in with your password alone. Set up a way to get a code, so a stolen password isn't enough."
+            "Off: you sign in with your password alone. Set up a way to get a code, so a stolen password isn't enough. If \
+             somebody else may be signed in as you now, set a new password too: that signs out every other browser."
         }
     }
 }

@@ -94,9 +94,14 @@ used. So there are ten changes an hour, and an eleventh is refused: a flood of m
 
 **When they sign in**, the code page asks for a code of the first way they have: the app, then a channel they named an
 address for, then email. The others are a button away. Sessions that are open elsewhere when somebody sets a way up are
-asked within a quarter of an hour, and before any change to users, roles, settings or their own Profile. Until then such a
-session still saves posts, pages and files. Somebody who sets a way up because their password is known elsewhere sets a new
-password first: that ends every other session at once.
+asked within a quarter of an hour, and before any change they make: to users, roles, settings and their own Profile, and to
+posts, pages, files and whatever else asks the admin right before it. Until then they still read. Somebody who sets a way
+up because another person may be signed in as them sets a new password as well: that ends every other session at once, and
+the section says so.
+
+**When a role needs a code from now on**, or somebody gets such a role, a session they have open is asked within a quarter
+of an hour, and before any change to users, roles, settings or their own Profile. Until then it still saves posts, pages
+and files, unless they have a way set up already.
 
 "Remember Me" remembers the whole sign-in, code included, for as long as the framework keeps it, whatever the settings
 say about remembering a browser. It ends with a new password, and whenever browsers are asked again: "Forget them" on

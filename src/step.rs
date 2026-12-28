@@ -1,5 +1,6 @@
 //! The step after the password: this package's answers to what the admin asks at a sign-in.
 
+use laravel::db::Builder;
 use otwdesign_admin::{Checked, Person, Sending, SignInStep, Visit, Way, Ways};
 
 use crate::engine::Stand;
@@ -58,6 +59,16 @@ impl SignInStep for TwoStep {
             Some(out) => ways.say(out),
             None => ways,
         })
+    }
+
+    /// Whoever has a way set up, but for a browser of theirs that isn't to be asked. Once the site has switched this
+    /// off, no code is wanted whatever they have, and saying that costs no statement.
+    fn may_ask(&self, user_id: &str, visit: &Visit) -> Option<Builder> {
+        if engine::switched_off() {
+            return None;
+        }
+
+        Some(store::has_a_way(user_id.parse().ok()?, visit))
     }
 
     async fn send(&self, person: &Person, way: &str, visit: &Visit) -> laravel::Result<Sending> {

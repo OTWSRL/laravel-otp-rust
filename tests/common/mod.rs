@@ -458,6 +458,16 @@ async fn own_profile_that_asks(
     Ok("Changed.".into_response())
 }
 
+/// What a package changes, asked right before it as the admin's README says.
+async fn of_a_package(request: laravel::prelude::Request) -> laravel::Result<&'static str> {
+    let Some(access) = otwdesign_admin::Access::of(&request) else {
+        laravel::abort!(403)
+    };
+    access.now::<Account>().await?;
+
+    Ok("Changed.")
+}
+
 /// A host whose mails go to `world`, with the admin and nothing of this package.
 pub fn without(world: &World) -> ApplicationBuilder {
     host(world, &database().1).refresh_database()
@@ -496,6 +506,11 @@ fn host(world: &World, url: &str) -> ApplicationBuilder {
             app.mail().extend("post", move |_, _| {
                 let world = world.clone();
                 async move { Ok(Post(world)) }
+            });
+        })
+        .with_services(|app| {
+            app.admin().routes(|route| {
+                route.post("/of-a-package", of_a_package);
             });
         })
         .with_routing(|routing, _| {

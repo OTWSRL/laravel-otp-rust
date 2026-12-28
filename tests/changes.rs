@@ -68,6 +68,69 @@ async fn a_session_from_before_a_way_was_set_up_changes_nothing() -> laravel::Re
     .await
 }
 
+/// Posts, pages and files are changes of other packages'. A session from before a way was set up makes none of them without
+/// a code, and neither does one of a browser that its owner has had forgotten.
+#[laravel::test]
+async fn a_session_from_before_makes_no_change_of_another_package() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        settings(&json!({ "remember_days": "30" })).await?;
+        let saves = async |browser: &mut Browser<'_>| {
+            let request = app.post("/admin/of-a-package").header("accept", "application/json");
+
+            browser.send(request).await.status().as_u16()
+        };
+        let (mut thief, mut hers) = (Browser::new(&app), Browser::new(&app));
+        thief.sign_in(&ada).await.assert_authenticated_as(&ada);
+        hers.sign_in(&ada).await;
+        assert_eq!((saves(&mut thief).await, saves(&mut hers).await), (200, 200));
+        let (key, _) = sets_up_an_app(&mut hers).await;
+        assert_eq!((saves(&mut thief).await, saves(&mut hers).await), (401, 200));
+        thief.get("/admin").await.assert_redirect_to(CODE);
+
+        // Whoever fears that somebody else is signed in is told what ends that at once.
+        let (mut eve, eves) = (Browser::new(&app), account("Eve", "administrator").await?);
+        let mut other = Browser::new(&app);
+        eve.sign_in(&eves).await;
+        other.sign_in(&eves).await;
+        other.get("/admin").await.assert_ok();
+        let page = eve.page("/admin/profile").await;
+        let said = "set a new password too: that signs out every other browser.";
+        assert!(page.to_string().contains(said), "{page}");
+        let (new, old) = (json!("another-password-1").to_string(), json!(PASSWORD).to_string());
+        let request = app.put("/admin/profile").form([
+            ("values[name]", "Eve"),
+            ("values[email]", eves.email.as_str()),
+            ("values[password]", new.as_str()),
+            ("values[current_password]", old.as_str()),
+            ("seen", page["props"]["seen"].as_str().unwrap()),
+        ]);
+        eve.send(request).await.assert_redirect_to("/admin/profile");
+        eve.get("/admin").await.assert_ok();
+        other.get("/admin").await.assert_redirect_to("/admin/login");
+
+        // A browser that isn't asked, in a new session, for as long as she leaves it so.
+        app.travel(61.seconds());
+        let mut trusted = Browser::new(&app);
+        trusted.sign_in(&ada).await;
+        trusted
+            .post(CODE, &[("way", "app"), ("code", &app_shows(&key, 0)), ("trust", "1")])
+            .await
+            .assert_authenticated_as(&ada);
+        trusted.post("/admin/logout", &[]).await.assert_guest();
+        trusted.sign_in(&ada).await.assert_authenticated_as(&ada);
+        assert_eq!(saves(&mut trusted).await, 200);
+        hers.press("forget", json!({})).await.card();
+        assert_eq!(saves(&mut trusted).await, 401);
+        trusted.get("/admin").await.assert_redirect_to(CODE);
+
+        Ok(())
+    })
+    .await
+}
+
 /// Runs `signs_in` as if `account` had set nothing up: the session is one from before.
 async fn before_it(account: &Account, signs_in: impl AsyncFnOnce()) -> laravel::Result<()> {
     let of = async |from: i64, to: i64| {

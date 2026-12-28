@@ -173,6 +173,18 @@ async fn read(user: i64, visit: Option<&Visit>, rules: Option<&Rules>) -> larave
     })
 }
 
+/// A row for each way this person has set up, and none for a browser that is remembered for them. Fewer days in the
+/// settings take such a browser away, so the settings aren't asked.
+pub(crate) fn has_a_way(user: i64, visit: &Visit) -> Builder {
+    let ways = theirs(METHODS, user);
+    let Some(browser) = visit.browser() else {
+        return ways;
+    };
+    let remembered = theirs(BROWSERS, user).filter(col("browser_hash").eq(browser) & col("expires_at").gt(now()));
+
+    ways.filter(!exists(remembered))
+}
+
 /// The settings as they are stored, for the screen that changes them.
 pub(crate) async fn choices() -> laravel::Result<String> {
     settings()

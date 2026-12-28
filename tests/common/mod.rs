@@ -934,7 +934,11 @@ pub fn app_shows(secret: &str, steps: i64) -> String {
 }
 
 /// Sets an app up in a session that is signed in, and gives its key and the backup codes.
+///
+/// The time stops here: a code that a test takes for the one that is used by now would be the next one, had thirty seconds
+/// begun meanwhile.
 pub async fn sets_up_an_app(browser: &mut Browser<'_>) -> (String, Vec<String>) {
+    browser.app.freeze_time();
     let card = browser.press("start_app", json!({})).await.card();
     let key = card.key();
     let values = also(

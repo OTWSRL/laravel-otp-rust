@@ -1263,3 +1263,52 @@ async fn what_is_old_of_somebody_who_is_held_keeps_nobody_waiting() -> laravel::
 
     own.drop(&app).await
 }
+
+/// A version of the application that adds a column to its users is put beside one that is running, which goes on. PostgreSQL
+/// refuses a statement that asked for every column there was, once on each connection that has prepared it.
+#[laravel::test]
+async fn a_column_that_is_added_to_the_users_stops_nobody() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_grows").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        let (ada, ben) = (account("Ada", "administrator").await?, account("Ben", "editor").await?);
+        let mut manager = Browser::new(&app);
+        manager.sign_in(&ada).await.assert_redirect_to("/admin");
+        let mut bens = Browser::new(&app);
+        bens.sign_in(&ben).await.assert_redirect_to("/admin");
+        for grows in [false, true] {
+            if grows {
+                let more = db::default_connection()?.query("alter table accounts add column more int null");
+                more.statement().await?;
+            }
+            sets_up_email(&mut bens, &world).await;
+            world.sent();
+            let mut another = Browser::new(&app);
+            another.sign_in(&ben).await.assert_redirect_to(CODE);
+            another
+                .type_code("email", &world.code())
+                .await
+                .assert_redirect_to("/admin");
+            let reset = format!("/admin/users/{}/sections/two_step/reset", ben.id);
+            let reset = manager.press_at_with_password(&reset, json!({})).await;
+            assert_eq!(
+                reset.said(),
+                "Two-step sign-in was reset for Ben.",
+                "a column more: {grows}"
+            );
+            let named = format!("otp:reset {}", ben.email);
+            app.command(&named).await.assert_exit_code(0);
+            app.travel(2.minutes());
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}

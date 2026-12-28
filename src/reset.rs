@@ -252,10 +252,20 @@ enum Found<U> {
 /// The users table itself, and not `admin_users`: whom the application leaves out there signs in as
 /// well, and can be reset nowhere but here.
 pub(crate) fn users<U: AdminUser>() -> laravel::Result<Builder> {
-    Ok(match U::META.connection {
+    let users = match U::META.connection {
         Some(connection) => db::connection(connection)?.table(U::META.table),
         None => db::table(U::META.table),
-    })
+    };
+
+    // The model's own columns, by name. PostgreSQL refuses a statement it has prepared for every column there is when one is
+    // added, once on each connection.
+    Ok(users.select(
+        U::META
+            .columns
+            .iter()
+            .map(|column| col(column.name))
+            .collect::<Vec<_>>(),
+    ))
 }
 
 async fn find<U: AdminUser>(named: &str) -> laravel::Result<Found<U>> {

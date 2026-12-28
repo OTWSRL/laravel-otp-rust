@@ -106,8 +106,9 @@ and files, unless they have a way set up already.
 "Remember Me" remembers the whole sign-in, code included, for as long as the framework keeps it, whatever the settings
 say about remembering a browser. It ends with a new password, and whenever browsers are asked again: "Forget them" on
 Profile, a first way that is set up, the last one that is taken away, a manager's reset, and fewer days in the settings.
-None of these signs anybody out. A session that is open and once typed a code goes on until that sign-in ends, for changes
-too: a new password ends it, from Profile every other one and from Edit User every one of that person's. "Forget them" and
+None of these signs anybody out. A session that is open and once typed a code, or came back by "Remember Me", goes on, for
+changes too, for as long as it is used: it ends when it wasn't used for two hours, or for what `SESSION_LIFETIME` says, and a
+new password ends it at once, from Profile every other one and from Edit User every one of that person's. "Forget them" and
 the section on Edit User say so where it is pressed.
 A sign-in the application's own page remembered is asked for a code when it comes to the admin.
 

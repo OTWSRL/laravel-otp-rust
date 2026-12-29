@@ -591,7 +591,7 @@ async fn send(act: &Act) -> laravel::Result<Answer> {
         purpose: Purpose::SetUp,
         known: false,
     };
-    if let Err(refusal) = sent::send(person, letter).await? {
+    if let Err(refusal) = sent::send_from(act, letter).await? {
         return Ok(Answer::refused(Invalid::form(refusal)));
     }
     let begun = begin(act, channel.id(), &address).await?;

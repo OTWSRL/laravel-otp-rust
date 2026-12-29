@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use laravel::db::{self, Condition, col, values};
 use laravel::time::{Timestamp, ToSpan};
-use otwdesign_admin::{Act, Invalid, Person};
+use otwdesign_admin::Person;
 
 use crate::channel::{AnyChannel, Message, Purpose};
 use crate::config;
@@ -127,62 +127,20 @@ fn refusal(earlier: &[Earlier], letter: &Letter, sent_to: &str, limit: usize, no
 /// they do: were they to stop, whoever has the password could stop the code its owner is typing by
 /// asking for another. `Err` is a refusal, in words for the person.
 pub(crate) async fn send(person: &Person, letter: Letter) -> laravel::Result<Result<(), &'static str>> {
-    let draft = Draft::of(letter)?;
+    let keys = Keys::of_the_application()?;
+    let code = secrets::six_digits()?;
+    let counted_as = letter.channel.counted_as(&letter.address);
+    let sent_to = keys.hash(&["address", letter.channel.id(), &counted_as]);
+    let hash = keys.hash(&letter.parts(&letter.user.to_string(), &counted_as, &code));
 
-    match store::about(person, || draft.issues()).await? {
-        Some(Ok(issued)) => goes_out(person, draft, issued).await,
-        Some(Err(refusal)) => Ok(Err(refusal)),
+    let issued = store::about(person, || issues(letter.clone(), sent_to.clone(), hash.clone())).await?;
+    let (id, at, minutes) = match issued {
+        Some(Ok(issued)) => issued,
+        Some(Err(refusal)) => return Ok(Err(refusal)),
         // Deleted meanwhile: nobody would ever take the row away.
-        None => Ok(Err(NOT_NOW)),
-    }
-}
+        None => return Ok(Err(NOT_NOW)),
+    };
 
-/// The same for a button on somebody's card. The code is written down as the card's other changes are, by who may still make
-/// them once the account is free, and nothing is sent before that.
-pub(crate) async fn send_from(act: &Act, letter: Letter) -> laravel::Result<Result<(), &'static str>> {
-    let person = act.about().person();
-    let draft = Draft::of(letter)?;
-    let issues = draft.issues();
-    store::is_free(person).await?;
-    // Nothing is changed where none goes out, and the log says so.
-    let issued = act.change(async { issues.await?.map_err(|refusal| Invalid::form(refusal).into()) });
-
-    goes_out(person, draft, issued.await?).await
-}
-
-/// A code that was made and isn't written down yet.
-struct Draft {
-    letter: Letter,
-    code: String,
-    sent_to: String,
-    hash: String,
-}
-
-impl Draft {
-    fn of(letter: Letter) -> laravel::Result<Self> {
-        let keys = Keys::of_the_application()?;
-        let code = secrets::six_digits()?;
-        let counted_as = letter.channel.counted_as(&letter.address);
-
-        Ok(Self {
-            sent_to: keys.hash(&["address", letter.channel.id(), &counted_as]),
-            hash: keys.hash(&letter.parts(&letter.user.to_string(), &counted_as, &code)),
-            letter,
-            code,
-        })
-    }
-
-    fn issues(&self) -> impl Future<Output = laravel::Result<Result<Issued, &'static str>>> + Send + 'static {
-        issues(self.letter.clone(), self.sent_to.clone(), self.hash.clone())
-    }
-}
-
-/// Sends what was written down. `Err` says that it didn't go.
-async fn goes_out(
-    person: &Person,
-    Draft { letter, code, .. }: Draft,
-    (id, at, minutes): Issued,
-) -> laravel::Result<Result<(), &'static str>> {
     let message = Message {
         code,
         minutes,
@@ -211,14 +169,16 @@ async fn goes_out(
     Ok(Err(NOT_SENT))
 }
 
-/// The id of a code that is written down, when that was, and for how many minutes it works.
-type Issued = (i64, Timestamp, i64);
-
-/// Writes a code down that is about to be sent, within the limits.
+/// Writes a code down that is about to be sent, within the limits: its id, when that was, and for how many minutes it
+/// works.
 ///
 /// One after another behind the settings' row, so that two at the same moment count each other. Nothing is sent in here: a
 /// service that takes its time would hold everybody's.
-async fn issues(letter: Letter, sent_to: String, hash: String) -> laravel::Result<Result<Issued, &'static str>> {
+async fn issues(
+    letter: Letter,
+    sent_to: String,
+    hash: String,
+) -> laravel::Result<Result<(i64, Timestamp, i64), &'static str>> {
     let rules = store::hold().await?;
     let now = now();
     let hour = col("created_at").gt(now - 1.hour());

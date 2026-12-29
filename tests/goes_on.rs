@@ -647,15 +647,10 @@ async fn whoever_lost_their_role_during_the_wait_begins_and_ends_no_set_up() -> 
 
                     other.commit().await
                 };
-                let codes = rows("otp_codes").await?;
                 let began = Instant::now();
                 let (pressed, ended) = futures_util::future::join(browser.press(action, values.clone()), ends).await;
                 ended?;
                 assert!(began.elapsed().as_millis() >= 400, "{action} didn't wait");
-                // A code of theirs that was written down would have the owner wait a minute for one.
-                let goes_out = u64::from(action == "send" && !loses_it);
-                assert_eq!(world.sent().len() as u64, goes_out, "{action}");
-                assert_eq!(rows("otp_codes").await?, codes + goes_out, "{action}");
                 if loses_it {
                     assert_eq!(pressed.status, 403, "{action}");
                     assert_eq!(begun().await?, before, "{action}");

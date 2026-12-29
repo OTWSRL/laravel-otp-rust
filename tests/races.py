@@ -306,20 +306,114 @@ def one_way_set_up_twice(rounds):
         check(other.inside(), "a backup code that was shown is one that was kept")
 
 
+def signed_in(how_many):
+    """That many people who are signed in and have no way yet, each in a browser."""
+    browsers = []
+    for copy in range(how_many):
+        email, _ = CROWD.person()
+        browser = Browser(copy)
+        browser.sign_in(email)
+        browsers.append(browser)
+
+    return browsers
+
+
 def the_ceiling(rounds):
+    """People who set a way up at the same moment count each other's codes: all of them together are sent no more than the
+    settings allow, and one address, which each of them names, is sent one."""
+    browsers = signed_in(8)
+    sql("""update otp_settings set choices = '{"setup_limit": "3"}'""")
     for _ in range(rounds):
         sql("delete from otp_codes")
-        sql("""update otp_settings set choices = '{"setup_limit": "3"}'""")
-        browsers = []
-        for copy in range(8):
-            email, _ = CROWD.person()
-            browser = Browser(copy)
-            browser.sign_in(email)
-            browsers.append(browser)
         answers = at_once([lambda browser=browser: browser.press("start", way="email")[0] for browser in browsers])
         sent = one("select count(*) from otp_codes")
         check((sorted(answers).count(200), sent) == (3, 3), f"a ceiling of 3 let {sent} be sent: {answers}")
-        sql("update otp_settings set choices = '{}'")
+    sql("update otp_settings set choices = '{}'")
+    for nth in range(rounds):
+        sql("delete from otp_codes")
+        number = f"555{nth:04}"
+        answers = at_once([
+            lambda browser=browser: browser.press("send", way="pager", pager=number)[0] for browser in browsers
+        ])
+        sent = one("select count(*) from otp_codes")
+        check((sorted(answers).count(200), sent) == (1, 1), f"one address was sent {sent} codes at once: {answers}")
+    sql("delete from otp_codes")
+
+
+def set_ups_beside_sign_ins(rounds):
+    """People set a way up while others are sent a code to sign in with, and type it while the first ask once more.
+    None of them ends another's change or waits for long, and neither limit is passed."""
+    sets_up = signed_in(4)
+    people = []
+    for _ in range(4):
+        email, _ = CROWD.person()
+        browser = Browser(0)
+        browser.sign_in(email)
+        _, answer = browser.press("start", way="email")
+        status, _ = browser.press("confirm", code=mailed(email)[-1], **brings(answer, "confirm"))
+        assert status == 200, status
+        people.append(email)
+    sql("""update otp_settings set choices = '{"setup_limit": "3"}'""")
+    presses = [lambda browser=browser: browser.press("start", way="email")[0] for browser in sets_up]
+    longest = 0
+    for nth in range(rounds):
+        sql("delete from otp_codes")
+        sql("delete from cache")
+        signs_in = [Browser(copy) for copy in range(4)]
+        began = time.monotonic()
+        answers = at_once(presses + [
+            lambda browser=browser, email=email: browser.sign_in(email) for browser, email in zip(signs_in, people)
+        ])
+        longest = max(longest, time.monotonic() - began)
+        set_up, let_on = sorted(answers[:4]), answers[4:]
+        sent = one("select count(*) from otp_codes where purpose <> 'sign_in'")
+        check((set_up, sent) == ([200, 200, 200, 422], 3), f"a ceiling of 3 let {sent} be sent beside sign-ins: {set_up}")
+        check(all(to.endswith("/admin/login/code") for to in let_on), f"sign-ins beside set-ups led to {let_on}")
+        sent = one("select count(*) from otp_codes where purpose = 'sign_in'")
+        check(sent == 4, f"four who signed in were sent {sent} codes, round {nth}")
+        began = time.monotonic()
+        answers = at_once(presses + [
+            lambda browser=browser, email=email: browser.type_code("email", mailed(email)[-1])[0]
+            for browser, email in zip(signs_in, people)
+        ])
+        longest = max(longest, time.monotonic() - began)
+        check(set(answers[:4]) <= {422} and set(answers[4:]) <= {302, 303}, f"codes beside set-ups: {answers}")
+        inside = sum(browser.inside() for browser in signs_in)
+        check(inside == 4, f"{inside} of 4 are inside, round {nth}")
+    print(f"  the longest of them took {longest:.2f} s", flush=True)
+    sql("update otp_settings set choices = '{}'")
+
+
+def a_sign_in_beside_codes_that_are_held(rounds):
+    """The application deletes somebody who was setting a way up, in a transaction that goes on for a while, so their code
+    is held. Whoever sets a way up meanwhile, and whoever signs in behind them, waits for nobody."""
+    asks = signed_in(rounds)
+    for browser in asks:
+        email, user = CROWD.person()
+        gone = Browser(0)
+        gone.sign_in(email)
+        gone.press("start", way="email")
+        signs_in, _ = CROWD.person()
+        other = Browser(1)
+        other.sign_in(signs_in)
+        _, answer = other.press("start", way="email")
+        other.press("confirm", code=mailed(signs_in)[-1], **brings(answer, "confirm"))
+        sql(f"delete from otp_codes where user_id <> {user}")
+        held = hold(f"otp_codes where id = {one(f'select id from otp_codes where user_id = {user}')}", 6)
+        took = {}
+
+        def timed(name, work):
+            began = time.monotonic()
+            took[name] = (work(), round(time.monotonic() - began, 1))
+
+        with concurrent.futures.ThreadPoolExecutor(2) as crowd:
+            crowd.submit(timed, "sets up", lambda: browser.press("start", way="email")[0])
+            time.sleep(0.3)
+            crowd.submit(timed, "signs in", lambda: Browser(1).sign_in(signs_in))
+        held.wait()
+        check(took["sets up"][0] == 200 and took["sets up"][1] < 1.5, f"a set-up beside a held code: {took}")
+        check(took["signs in"][0].endswith("/admin/login/code") and took["signs in"][1] < 1.5,
+              f"a sign-in behind a set-up beside a held code: {took}")
 
 
 def everything_at_once(rounds):
@@ -696,7 +790,8 @@ ROUNDS = [
     ("a code that is sent, and used, five times at once", a_sent_code, 4),
     ("24 tries at one sent code at once", tries_at_a_sent_code, 3),
     ("one way set up four times at once", one_way_set_up_twice, 5),
-    ("the ceiling for people who set a way up", the_ceiling, 1),
+    ("the ceiling for people who set a way up", the_ceiling, 20),
+    ("set-ups beside sign-ins", set_ups_beside_sign_ins, 20),
     ("a reset beside a sign-in that is remembered", a_reset_and_a_sign_in, 4),
     ("fewer days beside sign-ins that are remembered", fewer_days_and_a_sign_in, 8),
     ("every kind of change to one person at once", everything_at_once, 6),
@@ -708,6 +803,7 @@ if DATABASE != "sqlite":
         ("a way turned on behind what takes all away", a_way_beside_what_takes_all_away, 4),
         ("what somebody does whose deletion isn't kept yet", a_deletion_that_is_not_kept_yet, 2),
         ("what is cleaned up beside a row that is held", what_is_cleaned_up_beside_a_row_that_is_held, 2),
+        ("a sign-in beside codes that are held", a_sign_in_beside_codes_that_are_held, 2),
         ("an account that is saved after it was deleted", an_account_that_is_saved_after_it_was_deleted, 2),
         ("a last way beside the rule that needs it", the_last_way_beside_the_rule_that_needs_it, 3),
         ("a first code beside another address", a_first_code_beside_another_address, 8),

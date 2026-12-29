@@ -29,7 +29,11 @@ export default defineConfig({
     reporter: 'list',
     timeout: 90_000,
     expect: { timeout: 15_000 },
-    use: { baseURL: 'http://127.0.0.1:8981' },
+    use: {
+        baseURL: 'http://127.0.0.1:8981',
+        // On GitHub nobody can look at the browser: what a failed test did and saw is kept with the run.
+        trace: process.env.CI ? 'retain-on-failure' : 'off',
+    },
     projects: [{ name: 'chromium', use: { browserName: 'chromium' } }, ...others],
     webServer: {
         command: './e2e/serve.sh',

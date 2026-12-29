@@ -33,6 +33,9 @@ unset CDPATH
 # Nothing a shell exported under these names plays a part.
 unset E2E_DATABASE E2E_DATABASE_URL E2E_CROWD OTP_TEST_DATABASE_URL
 cd "$(dirname "$0")"
+# Every script is read to its end before anything runs. On a Mac, sh ends with 0 when a mistake in the writing stops a
+# script that has set a trap, and that would look like a run that passed.
+for script in test-all.sh tests/*.sh; do sh -n "$script"; done
 # Each of them is run with --part, and together they are the whole.
 PARTS='rust postgres mysql mariadb browsers'
 usage() {

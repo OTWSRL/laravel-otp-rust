@@ -579,6 +579,14 @@ impl Own {
         with_this_package(host(world, url)).create()
     }
 
+    /// Two copies of the site, which know nothing of each other but the database and the key.
+    #[allow(dead_code)]
+    pub fn copies(world: &World, url: &str) -> [Application; 2] {
+        let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+
+        [(); 2].map(|()| with_this_package(host(world, url)).with_env("APP_KEY", &key).create())
+    }
+
     /// The same as it is served: in the environment `testing` a change of the admin's is a part of a test's transaction,
     /// and with `APP_DEBUG` people are shown more of an error than its status.
     pub fn served(world: &World, url: &str) -> Application {

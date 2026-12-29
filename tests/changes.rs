@@ -284,10 +284,10 @@ async fn whatever_asks_everybody_again_ends_remember_me_too() -> laravel::Result
     .await
 }
 
-/// What "Forget them" answers, and the section on Edit User says: whoever is signed in stays so, a session that typed a code
-/// among them, and a new password signs out every browser but the one it is set in.
+/// What "Forget them" answers, and the section on Edit User says: whoever is signed in stays so, though a session that typed
+/// a code is asked for a new one, and a new password signs out every browser but the one it is set in.
 #[laravel::test]
-async fn a_session_that_typed_a_code_stays_until_a_new_password() -> laravel::Result<()> {
+async fn a_new_password_signs_out_at_once() -> laravel::Result<()> {
     let world = World::default();
     let app = with(&world).create();
     app.scope(async || {
@@ -308,7 +308,11 @@ async fn a_session_that_typed_a_code_stays_until_a_new_password() -> laravel::Re
         elsewhere.post(CODE, &form).await.assert_authenticated_as(&ada);
 
         let said = hers.press("forget", json!({})).await.said();
-        assert!(said.contains("Those that are signed in now stay signed in"), "{said}");
+        assert!(
+            said.contains("One that is signed in now is asked before it changes anything"),
+            "{said}"
+        );
+        // It still reads.
         elsewhere.get("/admin/users").await.assert_ok();
         let edit = format!("/admin/users/{}/edit", ada.id);
         let card = manager.section(&edit).await;

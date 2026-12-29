@@ -38,6 +38,7 @@ const TURNED_OFF: &str = "Set up, and turned off for everybody on this site: you
 const RULES_CHANGED: &str = "The site's settings for two-step sign-in were changed just now. Try again.";
 const TOO_MANY_CHANGES: &str = "You changed your two-step sign-in ten times within an hour, and were told of each by \
                                 email. Try again in an hour.";
+const OTHERS_ARE_ASKED: &str = "Your other browsers are asked for a code again.";
 const NO_CODE_CAME_YET: &str = "Your role must sign in with a code, and this is your last way to get one. Set up another \
                                 way first. When it is Email, a code that arrives there shows that they reach you.";
 
@@ -360,8 +361,8 @@ async fn managed_card(about: &About, state: &State) -> laravel::Result<Card> {
             "A reset is for somebody who can't get a code any more. It takes their ways, their backup codes and their \
              remembered browsers away, and tells them by email. Where their role must use a code, email is how they get \
              one after it: while mail doesn't arrive, a reset keeps them out. Wherever they are signed in now they stay \
-             signed in. If somebody else may be signed in as them, give them a new password too: that signs out every \
-             browser of theirs.",
+             signed in, and type a code there once more where their role must use one. If somebody else may be signed in \
+             as them, give them a new password too: that signs out every browser of theirs.",
         )
         .buttons([Button::new("reset", "Reset two-step sign-in").removes()]))
 }
@@ -673,8 +674,8 @@ async fn keep(act: &Act, user: i64, label: &str, way: Confirmed) -> laravel::Res
             let to = people::notices_go_to(user, &email).await?;
             let kept = store::add(user, way).await?;
             match &kept {
-                Kept::New(_) => email::tell(user, to, Change::Added(name)).await?,
-                Kept::Moved => email::tell(user, to, Change::Moved).await?,
+                Kept::New { .. } => email::tell(user, to, Change::Added(name)).await?,
+                Kept::Moved { .. } => email::tell(user, to, Change::Moved).await?,
                 _ => {}
             }
 
@@ -682,22 +683,28 @@ async fn keep(act: &Act, user: i64, label: &str, way: Confirmed) -> laravel::Res
         })
         .await?;
     let refused = |why: &str| Ok(Answer::refused(Invalid::form(why)));
-    let codes = match kept {
+    // They proved a code just now, so this session needn't be asked for one.
+    let (codes, mark) = match kept {
         Kept::Already => return Ok(already(label)),
         Kept::Off => return refused(NOT_HERE),
         Kept::CalledOff => return refused(START_AGAIN),
         Kept::TooMany => return refused(TOO_MANY_CHANGES),
-        Kept::Moved => return Ok(Answer::done("Codes go to your account's new address from now on.").passed()),
-        Kept::New(codes) => codes,
+        Kept::Moved { mark } => {
+            let done = format!("Codes go to your account's new address from now on. {OTHERS_ARE_ASKED}");
+
+            return Ok(Answer::done(done).passed().marked(mark));
+        }
+        Kept::New { codes, mark } => (codes, mark),
     };
     let done = format!("{label} is on: you're asked for a code from the next time you sign in.");
 
-    // They proved a code just now, so this session needn't be asked for one.
-    Ok(if codes.is_empty() {
-        Answer::done(done).passed()
+    let answer = if codes.is_empty() {
+        Answer::done(done)
     } else {
-        Answer::show(codes_card(codes)).say(Notice::success(done)).passed()
-    })
+        Answer::show(codes_card(codes)).say(Notice::success(done))
+    };
+
+    Ok(answer.passed().marked(mark))
 }
 
 /// Whether somebody may be left without a way of their own. Where a role of theirs must use a code,
@@ -747,7 +754,7 @@ async fn remove(act: &Act) -> laravel::Result<Answer> {
     let removed = act
         .change(async move {
             let removed = store::remove(user, &taken, last, &state.rules).await?;
-            if matches!(removed, Taken::Gone) {
+            if matches!(removed, Taken::Gone { .. }) {
                 let to = people::notices_go_to(user, &email).await?;
                 email::tell(user, to, Change::Removed(name)).await?;
             }
@@ -756,7 +763,16 @@ async fn remove(act: &Act) -> laravel::Result<Answer> {
         })
         .await?;
     let why = match removed {
-        Taken::Gone => return Ok(Answer::done(format!("{label} was removed from your sign-in."))),
+        Taken::Gone { mark, last } => {
+            let done = format!("{label} was removed from your sign-in.");
+            let done = if last {
+                done
+            } else {
+                format!("{done} {OTHERS_ARE_ASKED}")
+            };
+
+            return Ok(Answer::done(done).marked(mark));
+        }
         Taken::NotThere => "That way isn't set up. Reload the page to see what is.",
         Taken::TheirLast => NO_CODE_CAME_YET,
         Taken::RulesChanged => RULES_CHANGED,
@@ -798,12 +814,13 @@ async fn forget(act: &Act) -> laravel::Result<Answer> {
     let person = act.about().person();
     let user = engine::key(person)?;
     store::is_free(person).await?;
-    act.change(async move { store::forget_browsers(user).await }).await?;
+    let mark = act.change(async move { store::forget_browsers(user).await }).await?;
 
     Ok(Answer::done(
-        "Every browser is asked for a code at its next sign-in. Those that are signed in now stay signed in: a new \
-         password signs out all but this one.",
-    ))
+        "Every browser is asked for a code at its next sign-in. One that is signed in now is asked before it changes \
+         anything, and within a quarter of an hour. This one goes on, if you typed a code when you signed in here.",
+    )
+    .marked(mark))
 }
 
 /// A manager's reset of somebody who can't get in any more.

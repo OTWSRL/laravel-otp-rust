@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { PASSWORD } from '../playwright.config';
 import { anew, appShows, codeSentTo, problems, row, saves, section, sentTo, setUpAnApp, signIn } from './helpers';
 
-/** An account of this engine's own: `ada` and `bo` are administrators, `eve` and `art` editors. */
+/** An account of this engine's own: `ada`, `bo` and `ivy` are administrators, `eve` and `art` editors. */
 const account = (name: string) => `${name}-${test.info().project.name}@example.test`;
 
 test('an app is set up on Profile, asked for at the next sign-in, and reset by a manager', async ({ page }) => {
@@ -131,7 +131,10 @@ test('email is set up, sends a code at the sign-in, and remembers a browser wher
     await page.goto('/admin/profile');
     await expect(section(page)).toContainText("1 browser doesn't ask you for a code.");
     await section(page).getByRole('button', { name: 'Forget it' }).click();
-    await expect(section(page).getByRole('status')).toContainText('Every browser is asked for a code at its next sign-in.');
+    await expect(section(page).getByRole('status')).toHaveText(
+        'Every browser is asked for a code at its next sign-in. One that is signed in now is asked before it changes anything, ' +
+            'and within a quarter of an hour. This one goes on, if you typed a code when you signed in here.',
+    );
 
     // This one too, before it takes anything away: it was let in without a code.
     await row(page, 'Email').getByRole('button', { name: 'Remove' }).click();
@@ -151,6 +154,58 @@ test('email is set up, sends a code at the sign-in, and remembers a browser wher
     await section(page).getByLabel('Your password').press('Enter');
     await expect(section(page).getByRole('status')).toContainText('Email was removed from your sign-in.');
     expect(heard).toEqual([]);
+});
+
+test('a way that is removed asks every other browser again, and the one it was removed in goes on', async ({ page, browser }) => {
+    await signIn(page, account('ivy'));
+    const { key } = await setUpAnApp(page);
+    await row(page, 'Email').getByRole('button', { name: 'Set up' }).click();
+    await section(page).getByLabel('Code').fill(await codeSentTo(account('ivy')));
+    await section(page).getByRole('button', { name: 'Turn on' }).click();
+    await expect(section(page).getByRole('status')).toContainText('Email is on');
+
+    // Another browser of hers that typed a code, with a form half filled in.
+    const elsewhere = await browser.newContext();
+    const other = await elsewhere.newPage();
+    const heard = [problems(page), problems(other)];
+    await signIn(other, account('ivy'));
+    await expect(other).toHaveURL('/admin/login/code');
+    await other.getByLabel('Code').fill(appShows(key, 1));
+    await other.getByRole('button', { name: 'Verify' }).click();
+    await expect(other).toHaveURL('/admin');
+    await other.goto('/admin/profile');
+    const name = (of: typeof page) => of.getByLabel('Name');
+    const updates = (of: typeof page) => of.getByRole('button', { name: 'Update Profile' }).click();
+    await name(other).fill('Ivy Elsewhere');
+
+    await row(page, 'Authenticator app').getByRole('button', { name: 'Remove' }).click();
+    await section(page).getByLabel('Your password').fill(PASSWORD);
+    await section(page).getByLabel('Your password').press('Enter');
+    await expect(section(page).getByRole('status')).toHaveText(
+        'Authenticator app was removed from your sign-in. Your other browsers are asked for a code again.',
+    );
+    await name(page).fill('Ivy Here');
+    await updates(page);
+    await expect(page.getByText('Profile updated.')).toBeVisible();
+
+    // The other one reads on, and changes nothing without a code: by email now, since the app is gone.
+    const reads = await elsewhere.newPage();
+    await reads.goto('/admin/users');
+    await expect(reads).toHaveURL('/admin/users');
+    await reads.close();
+    await updates(other);
+    await expect(other).toHaveURL('/admin/login/code');
+    await other.getByRole('button', { name: 'Send a code' }).click();
+    await expect(other.getByText('Enter the 6-digit code we sent to i•••@example.test.')).toBeVisible();
+    await other.getByLabel('Code').fill(await codeSentTo(account('ivy'), 2));
+    await other.getByRole('button', { name: 'Verify' }).click();
+    await expect(other).toHaveURL('/admin/profile');
+    await expect(name(other)).toHaveValue('Ivy Here');
+    await name(other).fill('Ivy Elsewhere');
+    await updates(other);
+    await expect(other.getByText('Profile updated.')).toBeVisible();
+    expect(heard).toEqual([[], []]);
+    await elsewhere.close();
 });
 
 test("another package's channel is set up with an address of its own, and a role is made to use a code", async ({ page }) => {

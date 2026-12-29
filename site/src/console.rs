@@ -5,7 +5,7 @@ use spatie_permission::HasRoles;
 
 use crate::models::Account;
 
-/// Create the test accounts, with the password in E2E_PASSWORD: two administrators, an editor for
+/// Create the test accounts, with the password in E2E_PASSWORD: administrators and editors for
 /// each browser the tests run in, a subscriber, and as many editors more as `crowd` says.
 #[command("e2e:seed")]
 async fn seed(#[arg(long, default_value_t = 0)] crowd: u32, console: &mut Console) -> laravel::Result<()> {
@@ -24,6 +24,7 @@ async fn seed(#[arg(long, default_value_t = 0)] crowd: u32, console: &mut Consol
         for (name, role) in [
             ("Ada Admin", ADMINISTRATOR),
             ("Bo Admin", ADMINISTRATOR),
+            ("Ivy Admin", ADMINISTRATOR),
             ("Eve Editor", EDITOR),
             ("Art Editor", EDITOR),
             ("Lou Editor", EDITOR),

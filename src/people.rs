@@ -58,9 +58,13 @@ pub(crate) async fn proved(user: i64, address: &str) -> laravel::Result<()> {
     .await
 }
 
-/// From now on every browser of theirs is asked for a code at its next sign-in, whatever it remembers.
-pub(crate) async fn ask_again(user: i64) -> laravel::Result<()> {
-    write(values! { user_id: user, mark: secrets::mark()? }, ["mark"]).await
+/// From now on every browser of theirs is asked for a code at its next sign-in, whatever it remembers, and every session
+/// that typed one is asked again. Gives their own half of the [mark](mark) they have by it.
+pub(crate) async fn ask_again(user: i64) -> laravel::Result<String> {
+    let mark = secrets::mark()?;
+    write(values! { user_id: user, mark: &mark }, ["mark"]).await?;
+
+    Ok(mark)
 }
 
 /// Notes a set-up that begins, and names it. One that was begun before can't be finished any more. Behind their account.
@@ -87,22 +91,31 @@ pub(crate) async fn finishes(user: i64, name: &str) -> laravel::Result<bool> {
     Ok(begun.update(values! { begun: None::<String> }).await? == 1)
 }
 
+/// Whether somebody may make another change of their own.
+pub(crate) enum May {
+    /// They may, and this is their own half of the [mark](mark) they have before it.
+    Change(String),
+    /// They made too many this hour.
+    NotNow,
+}
+
 /// Counts a change of their own that they are told of by mail, or says that there were too many this
 /// hour. The change is refused then: were only the mail left out, a flood of changes would hide the
 /// one that matters. Behind the settings' row.
-pub(crate) async fn may_change(user: i64) -> laravel::Result<bool> {
+pub(crate) async fn may_change(user: i64) -> laravel::Result<May> {
     let (now, hour) = (now(), 1.hour());
-    let counted: Option<(i64, Option<Timestamp>)> = row(user)
-        .select(("changes", "changes_from"))
+    let counted: Option<(i64, Option<Timestamp>, Option<String>)> = row(user)
+        .select(("changes", "changes_from", "mark"))
         .lock_for_update()
         .first()
         .await?;
-    let (changes, from) = match counted {
-        Some((changes, Some(from))) if from > now - hour => (changes, from),
+    let (changes, from, mark) = counted.unwrap_or_default();
+    let (changes, from) = match from {
+        Some(from) if from > now - hour => (changes, from),
         _ => (0, now),
     };
     if changes >= CHANGES {
-        return Ok(false);
+        return Ok(May::NotNow);
     }
     write(
         values! { user_id: user, changes: changes + 1, changes_from: from },
@@ -110,7 +123,7 @@ pub(crate) async fn may_change(user: i64) -> laravel::Result<bool> {
     )
     .await?;
 
-    Ok(true)
+    Ok(May::Change(mark.unwrap_or_default()))
 }
 
 /// Whether it is time to tell them of wrong codes, asked once a day at most: of two requests that
@@ -153,7 +166,29 @@ pub(crate) fn inbox(proved: Option<String>, account: &str) -> String {
         .unwrap_or_else(|| account.to_owned())
 }
 
-/// The two texts that make up a person's mark: see [`SignInStep::mark`](otwdesign_admin::SignInStep::mark).
+/// The two texts that make up a person's mark: see [`SignInStep::mark`](otwdesign_admin::SignInStep::mark). `everyone`'s is
+/// another one when the settings remember browsers for fewer days, and `theirs` when they have every browser asked again.
+pub(crate) fn both(everyone: Option<&str>, theirs: Option<&str>) -> String {
+    format!("{}|{}", everyone.unwrap_or_default(), theirs.unwrap_or_default())
+}
+
+/// A query that finds a row while a session that typed a code under `mark` is asked for no other: while the person's own
+/// half is what it was. The settings' half is about what browsers remember, which is no reason to doubt a session that is
+/// open: with it whoever saves fewer days would send everybody on the site to the code page.
+pub(crate) fn has_the_mark(user: i64, mark: &str) -> db::Builder {
+    match mark.split_once('|') {
+        Some((_, "")) => {
+            // Nobody asked anything of theirs again so far. There may be no row of theirs, so it is the settings' that is found.
+            db::table(crate::rules::TABLE)
+                .filter(col("id").eq(crate::rules::ROW) & !db::exists(row(user).filter(col("mark").is_not_null())))
+        }
+        Some((_, theirs)) => row(user).filter(col("mark").eq(theirs)),
+        // None that this package gave.
+        None => row(user).filter(col("id").is_null()),
+    }
+}
+
+/// The mark as it is now.
 pub(crate) async fn mark(user: i64) -> laravel::Result<String> {
     let marks: Vec<(Option<String>, Option<String>)> = db::table(crate::rules::TABLE)
         .left_join(TABLE, col(format!("{TABLE}.user_id")).eq(user))
@@ -170,11 +205,7 @@ pub(crate) async fn mark(user: i64) -> laravel::Result<String> {
         .next()
         .ok_or_else(|| laravel::Error::msg(store::NO_SETTINGS))?;
 
-    Ok(format!(
-        "{}|{}",
-        everyone.unwrap_or_default(),
-        theirs.unwrap_or_default()
-    ))
+    Ok(both(everyone.as_deref(), theirs.as_deref()))
 }
 
 /// Notes the address of everybody who holds one of `roles`, where none is noted yet: a role was named that

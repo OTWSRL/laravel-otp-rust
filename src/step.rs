@@ -53,7 +53,7 @@ impl SignInStep for TwoStep {
                 .beyond_guessing(),
             );
         }
-        let ways = Ways::of(ways).remember_for(days);
+        let ways = Ways::of(ways).remember_for(days).marked(state.mark);
 
         Ok(match out.words() {
             Some(out) => ways.say(out),
@@ -85,6 +85,19 @@ impl SignInStep for TwoStep {
 
     async fn mark(&self, person: &Person) -> laravel::Result<String> {
         people::mark(engine::key(person)?).await
+    }
+
+    /// Over once the person had every browser forgotten, was reset, or has another set of ways than the one a code was typed
+    /// for, but for a way that came beside others. New backup codes take nothing away, so they aren't among it.
+    fn mark_stands(&self, user_id: &str, mark: &str) -> Option<Builder> {
+        if engine::switched_off() {
+            return None;
+        }
+
+        // Whoever has another key than a number has nothing here, and no mark that could stand.
+        let (user, mark) = user_id.parse().map_or((0, ""), |user| (user, mark));
+
+        Some(people::has_the_mark(user, mark))
     }
 }
 

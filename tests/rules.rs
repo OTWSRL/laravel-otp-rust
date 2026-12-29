@@ -317,8 +317,8 @@ async fn a_browser_is_remembered_for_as_long_as_the_settings_say() -> laravel::R
             .assert_authenticated_as(&ada);
         assert_eq!(
             week.press("forget", json!({})).await.said(),
-            "Every browser is asked for a code at its next sign-in. Those that are signed in now stay signed in: a new \
-             password signs out all but this one."
+            "Every browser is asked for a code at its next sign-in. One that is signed in now is asked before it changes \
+             anything, and within a quarter of an hour. This one goes on, if you typed a code when you signed in here."
         );
         week.post("/admin/logout", &[]).await;
         week.sign_in(&ada).await.assert_redirect_to(CODE);

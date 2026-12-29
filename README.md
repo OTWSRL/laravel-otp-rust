@@ -90,8 +90,8 @@ ends.
 - **Remembered browsers**, where the settings let people tick "Don't ask again on this device".
 
 Setting a way up asks for the password when it wasn't typed in the last quarter of an hour, and removing one asks each
-time. A set-up is finished within half an hour, once, and only the last one that was begun. With the last way go the
-backup codes and the remembered browsers. Each change is told to the person by email, and so is a backup code that was
+time. A set-up is finished within half an hour, once, and only the last one that was begun. With any way that is removed go
+the remembered browsers, and with the last one the backup codes. Each change is told to the person by email, and so is a backup code that was
 used. So there are ten changes an hour, and an eleventh is refused: a flood of mails would hide the one that matters.
 
 **When they sign in**, the code page asks for a code of the first way they have: the app, then a channel they named an
@@ -107,11 +107,25 @@ and files, unless they have a way set up already.
 
 "Remember Me" remembers the whole sign-in, code included, for as long as the framework keeps it, whatever the settings
 say about remembering a browser. It ends with a new password, and whenever browsers are asked again: "Forget them" on
-Profile, a first way that is set up, the last one that is taken away, a manager's reset, and fewer days in the settings.
-None of these signs anybody out. A session that is open and once typed a code, or came back by "Remember Me", goes on, for
-changes too, for as long as it is used: it ends when it wasn't used for two hours, or for what `SESSION_LIFETIME` says, and a
-new password ends it at once, from Profile every other one and from Edit User every one of that person's. "Forget them" and
-the section on Edit User say so where it is pressed.
+Profile, a first way that is set up, any way that is removed, "Use the new address", a manager's reset, and fewer days in the
+settings.
+
+**A session that is open is asked again** after all of these but the last. One that typed a code, or came back by "Remember
+Me", needs a new one before any change it makes, to posts and pages too, and at a page within a quarter of an hour. Until
+then it still reads. This is so for the person's other sessions: the browser the button was pressed in goes on, when a code
+was typed in it, and the page says so. A manager's own sessions have nothing to do with somebody else's reset. Where there
+is nothing left to ask for, as after the last way was removed, the others go on with the password alone; where their role
+must use a code, they are asked for one by email.
+
+- A form that is open there loses nothing by itself: its autosave is refused, the form says that what is typed isn't being
+  kept, and once a code is typed in another tab the next autosave takes all of it. Whoever presses Save first types the code
+  and comes back to the form as it was kept last.
+- It signs nobody out. A new password does, at once: from Profile every other session, and from Edit User every one of that
+  person's. That is what to do when somebody else may be signed in, and the section says so.
+- New backup codes, a second way beside the first and fewer days in the settings take nothing away from whoever is signed
+  in, so they ask no open session. To have the others asked, press "Forget them" or remove the way.
+- A session from before the site had this version is asked for a code once more.
+
 A sign-in the application's own page remembered is asked for a code when it comes to the admin.
 
 **On Edit User**, whoever may change that person sees which ways they have, how many backup codes are left and how many
@@ -357,13 +371,14 @@ other rows. A change to an address begins at `otp_people`. A code is used by an 
 | --- | --- |
 | Not installed | Nothing |
 | A sign-in | One statement more. One more where a role must use a code, for the person's roles, and one more in each request about a code by email: whether the password came by email too |
-| A page of the admin after it | No statement. The menu's item, and All Users in front of it, which the admin adds for the first item under any: 150 bytes of page data at most |
+| A page of the admin after it | No statement, but one at one page in a quarter of an hour for whoever typed a code. The menu's item, and All Users in front of it, which the admin adds for the first item under any: 150 bytes of page data at most |
+| A change: a save, an autosave | No statement |
 | Profile and Edit User | One statement, about 900 and 350 bytes of page data, and the admin's file for sections (5 kB gzipped) |
 | The script of any page | Nothing: this package has none |
 | The program | 1.4 MB more of 43 MB, stripped (0.6 MB gzipped) |
 | Memory | Less than 1 MB more of 36 MB, after 1,500 pages and 60 sign-ins |
 
-`tests/queries.rs` holds the statements and the page data.
+`tests/queries.rs` and `tests/asked_again.rs` hold the statements and the page data.
 
 A code that is sent or typed is a change of its own, which the database server ends after five seconds.
 

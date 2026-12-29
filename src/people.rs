@@ -19,7 +19,7 @@ use otwdesign_admin::{AdminUser, EmailChangedByManager, Held, Person, change_wit
 use crate::channel::Channel;
 use crate::email::{self, Change, Email};
 use crate::store::{self, now};
-use crate::{engine, old, reset, secrets, sent};
+use crate::{engine, reset, secrets, sent};
 
 pub(crate) const TABLE: &str = "otp_people";
 
@@ -247,8 +247,8 @@ fn note_later<U: AdminUser>(held: Vec<Person>, since: Instant, first: Option<tra
 fn not_noted(many: usize) -> String {
     format!(
         "Two-step sign-in: a role must use a code now, and the address of {many} of its people isn't noted, because \
-         something else holds their accounts, or one of them where the database can't leave out that one. Until they \
-         signed in with a code, or the settings are saved again, their codes go where their account says"
+         something else holds their accounts. Until they signed in with a code, or the settings are saved again, their \
+         codes go where their account says"
     )
 }
 
@@ -261,12 +261,6 @@ async fn noted<U: AdminUser>(people: Vec<Person>) -> Vec<Person> {
             let is_held = |person: &Person| engine::key(person).is_ok_and(|user| held.contains(&user));
 
             people.into_iter().filter(is_held).collect()
-        }
-        // Nobody is asked for again on such a server: each time that it refuses may cost a connection.
-        Err(error) if error.is::<Held>() => {
-            tracing::error!("{}", not_noted(people.len()));
-
-            Vec::new()
         }
         // The database may have ended it for another's sake.
         Err(error) => {
@@ -286,16 +280,7 @@ async fn note_these<U: AdminUser>(people: &[Person]) -> laravel::Result<Vec<i64>
     let mut held: BTreeSet<i64> = people.iter().map(engine::key).collect::<laravel::Result<_>>()?;
     let key = U::META.key.name();
     let accounts = reset::users::<U>()?.filter(col(key).is_in(held.iter().copied().collect::<Vec<_>>()));
-    let there: Vec<U> = match accounts.clone().shared_lock().skip_locked().get().await {
-        // MariaDB before 10.6 says no more than that somebody is held.
-        Err(error) if old::is_unknown_to_the_server(&error) => {
-            match accounts.clone().shared_lock().no_wait().get().await {
-                Err(error) if old::is_held(&error) => return Err(Held.into()),
-                there => there?,
-            }
-        }
-        there => there?,
-    };
+    let there: Vec<U> = accounts.clone().shared_lock().skip_locked().get().await?;
     let mut there: BTreeMap<i64, String> = there
         .iter()
         .filter_map(|user| Some((user.auth_id().to_string().parse().ok()?, user.admin_email())))

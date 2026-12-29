@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use common::*;
 use laravel::db;
@@ -35,15 +36,39 @@ impl Queries {
 
     /// How many of those since the last look ask where a password came from.
     fn of_the_password(&self) -> usize {
-        let asks = |sql: &String| sql.contains("admin_password_links");
+        self.take().iter().filter(|sql| asks_of_the_password(sql)).count()
+    }
 
-        self.take().iter().filter(|sql| asks(sql)).count()
+    /// Those since the last look, once a sign-in's question where the password came from is among them, and without it.
+    /// Where there is a step the admin asks that behind the answer to whoever is through, unless the step did, and nobody
+    /// waits for it: what is counted next would have it for its own.
+    async fn once_through(&self) -> Vec<String> {
+        let began = Instant::now();
+        loop {
+            let seen = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if seen.iter().any(|sql| asks_of_the_password(sql)) {
+                break;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "nobody asked where the password came from: {seen:#?}"
+            );
+            laravel::task::sleep(5.milliseconds()).await;
+        }
+        let (asked, others): (Vec<_>, Vec<_>) = self.take().into_iter().partition(|sql| asks_of_the_password(sql));
+        assert_eq!(asked.len(), 1, "{asked:#?}");
+
+        others
     }
 
     /// Those since the last look that name a table of this package's.
     fn own(&self) -> Vec<String> {
         self.take().into_iter().filter(|sql| sql.contains("otp_")).collect()
     }
+}
+
+fn asks_of_the_password(sql: &str) -> bool {
+    sql.contains("admin_password_links")
 }
 
 const PAGES: [&str; 5] = [
@@ -54,15 +79,23 @@ const PAGES: [&str; 5] = [
     "/admin/users/new",
 ];
 
-/// What a sign-in runs, and each page after it with the length of its data.
-async fn cost(app: &laravel::Application) -> laravel::Result<(Vec<String>, Vec<(Vec<String>, usize)>)> {
+/// What a sign-in runs, and each page after it with the length of its data. With the package there is a step, and so the
+/// admin's question behind the answer.
+async fn cost(
+    app: &laravel::Application,
+    with_the_package: bool,
+) -> laravel::Result<(Vec<String>, Vec<(Vec<String>, usize)>)> {
     let ada = account("Ada", "administrator").await?;
     let queries = Queries::listen();
     let mut browser = Browser::new(app);
     browser.get("/admin/login").await;
     queries.take();
     browser.sign_in(&ada).await.assert_authenticated_as(&ada);
-    let sign_in = queries.take();
+    let sign_in = if with_the_package {
+        queries.once_through().await
+    } else {
+        queries.take()
+    };
     // The first answer after a sign-in carries what only that one does.
     browser.page("/admin").await;
     let mut pages = Vec::new();
@@ -79,9 +112,9 @@ async fn cost(app: &laravel::Application) -> laravel::Result<(Vec<String>, Vec<(
 async fn it_costs_one_statement_at_a_sign_in_and_none_on_a_page() -> laravel::Result<()> {
     let world = World::default();
     let app = without(&world).create();
-    let (sign_in, pages) = app.scope(async || cost(&app).await).await?;
+    let (sign_in, pages) = app.scope(async || cost(&app, false).await).await?;
     let app = with(&world).create();
-    let (with_it, pages_with_it) = app.scope(async || cost(&app).await).await?;
+    let (with_it, pages_with_it) = app.scope(async || cost(&app, true).await).await?;
 
     let own: Vec<&String> = with_it.iter().filter(|sql| sql.contains("otp_")).collect();
     assert_eq!(own.len(), 1, "{own:#?}");
@@ -101,8 +134,8 @@ async fn it_costs_one_statement_at_a_sign_in_and_none_on_a_page() -> laravel::Re
 #[laravel::test]
 async fn it_costs_no_statement_at_a_change_of_another_package() -> laravel::Result<()> {
     let world = World::default();
-    let saved = async |app: &laravel::Application, browser: &mut Browser<'_>| {
-        let queries = Queries::listen();
+    let saved = async |app: &laravel::Application, browser: &mut Browser<'_>, queries: &Queries| {
+        queries.take();
         browser.send(app.post("/admin/of-a-package")).await.assert_ok();
 
         queries.take()
@@ -111,21 +144,24 @@ async fn it_costs_no_statement_at_a_change_of_another_package() -> laravel::Resu
     let plain = app
         .scope(async || {
             let ada = account("Ada", "administrator").await?;
+            let queries = Queries::listen();
             let mut browser = Browser::new(&app);
             browser.sign_in(&ada).await;
             browser.page("/admin").await;
 
-            Ok::<_, laravel::Error>(saved(&app, &mut browser).await)
+            Ok::<_, laravel::Error>(saved(&app, &mut browser, &queries).await)
         })
         .await?;
     let app = with(&world).create();
     app.scope(async || {
         let ada = account("Ada", "administrator").await?;
         settings(&json!({ "remember_days": "30" })).await?;
+        let queries = Queries::listen();
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await;
+        queries.once_through().await;
         browser.page("/admin").await;
-        let with_it = saved(&app, &mut browser).await;
+        let with_it = saved(&app, &mut browser, &queries).await;
         assert_eq!(with_it.len(), plain.len(), "{with_it:#?}");
 
         let (key, _) = sets_up_an_app(&mut browser).await;
@@ -135,10 +171,12 @@ async fn it_costs_no_statement_at_a_change_of_another_package() -> laravel::Resu
         trusted
             .post(CODE, &[("way", "app"), ("code", &app_shows(&key, 0)), ("trust", "1")])
             .await;
+        queries.once_through().await;
         trusted.post("/admin/logout", &[]).await;
         trusted.sign_in(&ada).await.assert_authenticated_as(&ada);
+        queries.once_through().await;
         trusted.page("/admin").await;
-        let remembered = saved(&app, &mut trusted).await;
+        let remembered = saved(&app, &mut trusted, &queries).await;
         assert_eq!(remembered.len(), plain.len(), "{remembered:#?}");
 
         Ok(())
@@ -226,19 +264,23 @@ async fn where_a_password_came_from_is_asked_only_for_a_code_by_email() -> larav
     let app = with(&world).create();
     app.scope(async || {
         let (ada, eve) = (account("Ada", "administrator").await?, account("Eve", "editor").await?);
+        let queries = Queries::listen();
         let mut browser = Browser::new(&app);
         browser.sign_in(&ada).await;
+        queries.once_through().await;
         let (key, _) = sets_up_an_app(&mut browser).await;
         let mut hers = Browser::new(&app);
         hers.sign_in(&eve).await;
+        queries.once_through().await;
         sets_up_email(&mut hers, &world).await;
         app.travel(61.seconds());
 
-        let queries = Queries::listen();
+        queries.take();
         let mut next = Browser::new(&app);
         next.sign_in(&ada).await;
         assert_eq!(queries.of_the_password(), 0, "a sign-in that waits for an app's code");
         next.type_code("app", &app_shows(&key, 0)).await;
+        queries.once_through().await;
         next.page(&format!("/admin/users/{}/edit", ada.id)).await;
 
         let mut next = Browser::new(&app);

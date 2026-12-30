@@ -1293,3 +1293,82 @@ async fn a_column_that_is_added_to_the_users_stops_nobody() -> laravel::Result<(
 
     own.drop(&app).await
 }
+
+/// Two codes work, and a wrong one is being counted at them, at one after the other by their ids. What ends or removes
+/// them all comes in between, and waits until that is through. The one with the lower id was written later here, so the
+/// table and its index have them the other way round: were they taken as they are found, each would wait for the other.
+#[laravel::test]
+async fn whoever_takes_all_codes_of_somebody_waits_for_one_that_is_counted() -> laravel::Result<()> {
+    if database().0 != "postgres" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_in_order").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        settings(&json!({ "roles": role("editor").await? })).await?;
+        let ada = account("Ada", "administrator").await?;
+        let mut adas = Browser::new(&app);
+        adas.sign_in(&ada).await.assert_redirect_to("/admin");
+        for by_a_reset in [true, false] {
+            let eli = account(if by_a_reset { "Eli" } else { "Eve" }, "editor").await?;
+            let mut elis = Browser::new(&app);
+            elis.sign_in(&eli).await.assert_redirect_to(CODE);
+            app.travel(2.minutes());
+            elis.send_code("email").await;
+            let theirs = || db::table("otp_codes").filter(db::col("user_id").eq(eli.id));
+            let ids: Vec<i64> = theirs().order_by("id").pluck("id").await?;
+            let &[first, last] = &*ids else {
+                panic!("two codes: {ids:?}")
+            };
+            theirs()
+                .filter(db::col("id").eq(last))
+                .update(db::values! { id: -first })
+                .await?;
+            let counted = |id: i64| theirs().filter(db::col("id").eq(id)).increment("tries", 1);
+
+            let mut counts = db::begin().await?;
+            assert_eq!(counts.scope(async |_| counted(-first).await).await?, 1);
+            let path = format!("/admin/users/{}/edit", eli.id);
+            let page = adas.page(&path).await;
+            let holds = page["props"]["values"]["role"].as_str().expect("the role they hold");
+            let form = [
+                ("values[name]", "Eli"),
+                ("values[email]", "given@example.test"),
+                ("values[password]", ""),
+                ("values[role]", holds),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
+            let takes_all = async {
+                if by_a_reset {
+                    let reset = format!("/admin/users/{}/sections/two_step/reset", eli.id);
+                    adas.press_at_with_password(&reset, json!({})).await.card();
+                } else {
+                    adas.put(&path, &form).await;
+                    assert_eq!(Account::find_or_fail(eli.id).await?.email, "given@example.test");
+                }
+
+                Ok::<_, laravel::Error>(())
+            };
+            let goes_on = async {
+                laravel::task::sleep(1.seconds()).await;
+                let next =
+                    laravel::task::timeout(500.milliseconds(), counts.scope(async |_| counted(first).await)).await;
+                assert_eq!(next.expect("it waits for whoever takes them all")?, 1);
+                assert!(!theirs().filter(db::col("used_at").is_not_null()).exists().await?);
+                counts.commit().await
+            };
+            let (taken, went_on) = futures_util::future::join(takes_all, goes_on).await;
+            went_on?;
+            taken?;
+            let work = theirs().filter(db::col("used_at").is_null());
+            assert_eq!(work.count().await?, 0, "a code still works");
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}

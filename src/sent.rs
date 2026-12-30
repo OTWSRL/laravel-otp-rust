@@ -227,9 +227,19 @@ struct Good {
     code_hash: String,
 }
 
+/// Holds every code that was sent to somebody, for a change that takes more than one of them. A wrong code is counted at
+/// each that still works, by their ids, and may be on its way at this moment: were they taken in another order here, the
+/// two could wait for each other, and the database would end one.
+pub(crate) async fn hold_all(user: i64) -> laravel::Result<()> {
+    let theirs = db::table(TABLE).filter(col("user_id").eq(user)).order_by("id");
+
+    theirs.lock_for_update().pluck::<i64>("id").await.map(drop)
+}
+
 /// No code that was sent to somebody and not used yet is good any more. Behind the settings' row. They stay in the
 /// count of what was sent.
 pub(crate) async fn end_all(user: i64) -> laravel::Result<()> {
+    hold_all(user).await?;
     db::table(TABLE)
         .filter(col("user_id").eq(user) & col("used_at").is_null())
         .update(values! { used_at: now() })

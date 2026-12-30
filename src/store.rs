@@ -15,6 +15,7 @@ use crate::old;
 use crate::people::{self, May};
 use crate::rules::{ROW, Rules, TABLE};
 use crate::secrets::{self, BACKUP_CODES, Keys};
+use crate::sent;
 use crate::tries::{self, Tries};
 
 const METHODS: &str = "otp_methods";
@@ -538,6 +539,7 @@ pub(crate) async fn forget(user: i64) -> laravel::Result<Gone> {
     for table in [METHODS, BACKUPS, BROWSERS] {
         found += theirs(table, user).delete().await?;
     }
+    sent::hold_all(user).await?;
     left += theirs(CODES, user).delete().await?;
     left += theirs(tries::TABLE, user).delete().await?;
 

@@ -386,6 +386,8 @@ async fn every_copy_of_the_site_asks() -> laravel::Result<()> {
     })
     .await;
     assert_eq!(two.scope(async || saves(two, &mut there).await).await, 401);
+    // PostgreSQL takes no database away that somebody is connected to.
+    one.scope(async || db::manager().shutdown().await).await;
     own.drop(two).await
 }
 

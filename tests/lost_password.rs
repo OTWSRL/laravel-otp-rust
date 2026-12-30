@@ -337,3 +337,44 @@ async fn the_console_lets_somebody_in_whose_only_way_is_email() -> laravel::Resu
     })
     .await
 }
+
+/// A password that was set on the server didn't come by mail, so a code by email counts with it. The command that sets it says
+/// that a code is still asked for, and what ends that.
+#[laravel::test]
+async fn a_new_password_from_the_server_takes_a_code_by_email() -> laravel::Result<()> {
+    const FROM_THE_SERVER: &str = "a-new-one-from-the-server";
+    let world = World::default();
+    let app = with(&world).with_env("ADMIN_NEW_PASSWORD", FROM_THE_SERVER).create();
+    let ada = app
+        .scope(async || {
+            let ada = account("Ada", "administrator").await?;
+            settings(&json!({ "roles": role("administrator").await? })).await?;
+            loses_their_password(&app, &world, &ada).await;
+
+            Ok::<_, laravel::Error>(ada)
+        })
+        .await?;
+    let ran = app.command(&format!("admin:new-password {}", ada.email)).await;
+    ran.assert_successful();
+    let said = format!("{} {}", ran.output(), ran.error_output());
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(said.contains(&format!("otp:reset {}", ada.id)), "{said}");
+
+    app.scope(async || {
+        let mut browser = Browser::new(&app);
+        browser
+            .post(
+                "/admin/login",
+                &[("email", ada.email.as_str()), ("password", FROM_THE_SERVER)],
+            )
+            .await;
+        browser.send_code("email").await;
+        browser
+            .type_code("email", &world.code())
+            .await
+            .assert_authenticated_as(&ada);
+
+        Ok(())
+    })
+    .await
+}

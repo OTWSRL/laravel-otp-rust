@@ -166,8 +166,9 @@ opens nothing by itself:
 - **No code by email is taken** until the person signed in another way: with their app, a phone or another address they
   named for a channel, or a backup code. None is sent either, and the code page says why.
 - **Whoever has no other way** reads there who can help: a manager, who presses "Reset two-step sign-in" or sets a new
-  password for them on Edit User, or `otp:reset` on the server. After any of the three a code by email counts again. Edit
-  User tells the manager the same, and to make sure first that it was the person who asked for the link.
+  password for them on Edit User, or `otp:reset` on the server. After any of the three a code by email counts again, and
+  so it does after `admin:new-password` on the server. Edit User tells the manager the same, and to make sure first that
+  it was the person who asked for the link.
 - **"Send password reset"** on the Users screen mails the same link, so it helps with the password and not with the code.
 - **It ends** with the first sign-in that passes, and from then on codes by email are what they were.
 - **Whoever needs no code** signs in with the new password alone, as with the old one.
@@ -175,8 +176,8 @@ opens nothing by itself:
 It is the same after a page of the application's own that sets passwords with the framework's `Passwords`. Every browser
 is asked again after any new password, those included that weren't asked any more.
 
-On a site with one administrator whose only second step is email, a lost password therefore ends at `otp:reset` on the
-server. Backup codes, or an app beside the email, spare that.
+On a site with one administrator whose only second step is email, a lost password therefore ends on the server, at
+`otp:reset`, or at `admin:new-password` in the place of the link. Backup codes, or an app beside the email, spare that.
 
 ## Settings
 

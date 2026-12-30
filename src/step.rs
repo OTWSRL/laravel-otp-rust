@@ -99,6 +99,12 @@ impl SignInStep for TwoStep {
 
         Some(people::has_the_mark(user, mark))
     }
+
+    /// `admin:new-password` names it: a new password from the server takes no way of theirs away. Once the site has switched
+    /// this off nobody is asked for a code, and there is nothing to name.
+    fn reset_command(&self) -> Option<&str> {
+        (!engine::switched_off()).then_some("otp:reset")
+    }
 }
 
 fn offered(way: &engine::Way) -> Way {

@@ -1329,7 +1329,7 @@ async fn a_new_password_waits_for_nobody_who_presses_again_and_again() -> larave
         const EVERY: i64 = 40;
         const PRESSES: i64 = 170;
         let presses = (0..PRESSES).map(|nth| {
-            let press = elis.cookies(app.post(&format!("{CODE}/send")).form(vec![("way", "email")]));
+            let press = elis.cookies(app.post(format!("{CODE}/send")).form(vec![("way", "email")]));
 
             async move {
                 laravel::task::sleep((nth * EVERY).milliseconds()).await;
@@ -1369,6 +1369,93 @@ async fn a_new_password_waits_for_nobody_who_presses_again_and_again() -> larave
         assert!(took < 2_000, "the new password waited for {took} ms");
         let failed = pressed.iter().filter(|answer| answer.status().as_u16() >= 500);
         assert_eq!(failed.count(), 0, "a press failed");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
+/// A browser is remembered, or a code is sent, on a server that takes a second to write it down. Meanwhile "Forget them" is
+/// pressed, or a manager resets the person. That comes after it and takes it away: nothing of it is left.
+#[laravel::test]
+async fn what_is_written_down_as_it_is_taken_away_goes_too() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_taken_as_written").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        settings(&json!({ "roles": role("editor").await?, "remember_days": "30" })).await?;
+        let ada = account("Ada", "administrator").await?;
+        let mut adas = Browser::new(&app);
+        adas.sign_in(&ada).await.assert_redirect_to("/admin");
+        if database().0 == "postgres" {
+            let slow = "create function takes_long() returns trigger language plpgsql as $$ begin perform pg_sleep(1); return \
+                        new; end $$";
+            db::default_connection()?.query(slow).unprepared().await?;
+        }
+        let takes_long = async |table: &str| {
+            let does = if database().0 == "postgres" {
+                "execute procedure takes_long()"
+            } else {
+                "begin do sleep(1); end"
+            };
+            let trigger = format!("create trigger slow_{table} after insert on {table} for each row {does}");
+
+            db::default_connection()?.query(db::AssertSqlSafe(trigger)).unprepared().await
+        };
+        takes_long("otp_browsers").await?;
+
+        for (name, table, by_a_reset) in [
+            ("Eli", "otp_browsers", false),
+            ("Eve", "otp_browsers", true),
+            ("Fay", "otp_codes", true),
+        ] {
+            let person = account(name, "editor").await?;
+            let (mut one, mut other) = (Browser::new(&app), Browser::new(&app));
+            one.sign_in(&person).await.assert_redirect_to(CODE);
+            one.type_code("email", &world.code()).await.assert_redirect_to("/admin");
+            app.travel(2.minutes());
+            let code = if table == "otp_codes" {
+                takes_long(table).await?;
+
+                None
+            } else {
+                other.sign_in(&person).await.assert_redirect_to(CODE);
+
+                Some(world.code())
+            };
+            let writes = async {
+                if let Some(code) = &code {
+                    let typed = [("way", "email"), ("code", code), ("trust", "1")];
+                    other.post(CODE, &typed).await.assert_redirect_to("/admin");
+                } else {
+                    other.sign_in(&person).await;
+                }
+
+                Instant::now()
+            };
+            let takes_away = async {
+                laravel::task::sleep(500.milliseconds()).await;
+                let began = Instant::now();
+                if by_a_reset {
+                    let reset = format!("/admin/users/{}/sections/two_step/reset", person.id);
+                    adas.press_at_with_password(&reset, json!({})).await.card();
+                } else {
+                    one.press("forget", json!({})).await.card();
+                }
+
+                began
+            };
+            let (written, began) = futures_util::future::join(writes, takes_away).await;
+            assert!(began < written, "{name}: it was written before");
+            let left = db::table(table).filter(db::col("user_id").eq(person.id));
+            assert_eq!(left.count().await?, 0, "{name}: something is left in {table}");
+        }
 
         Ok::<_, laravel::Error>(())
     })

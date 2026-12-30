@@ -267,6 +267,9 @@ pub(crate) async fn tried<T, F: Future<Output = laravel::Result<T>>>(change: imp
 /// from changing that account. What is right only while the account is as it is, or waits for a row that a new address
 /// takes, is for [`about_now`].
 ///
+/// So the account doesn't put this in an order with "Forget them", a removal or a reset. The settings' row does: a browser
+/// that is remembered and a code that is issued have it until they are through, as those three do, and none is missed.
+///
 /// What the application does to somebody may take its time, and holds their account meanwhile, and in it whatever there
 /// is about them here. So the account isn't waited for: whoever waits has a connection, and one person in a few tabs would
 /// have all of them.

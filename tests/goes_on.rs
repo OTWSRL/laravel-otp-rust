@@ -6,6 +6,7 @@ mod common;
 use std::time::Instant;
 
 use common::*;
+use futures_util::future::join3;
 use laravel::db;
 use laravel::model::update;
 use laravel::testing::prelude::*;
@@ -298,6 +299,72 @@ async fn whoever_is_held_takes_nobodys_connection() -> laravel::Result<()> {
     .await?;
 
     own.drop(&app).await
+}
+
+/// Two wrong codes at the same moment are both told so, and both count, also where another transaction has just given up the
+/// place in the table that both of them write to.
+#[laravel::test]
+async fn two_wrong_codes_at_the_same_moment_both_count() -> laravel::Result<()> {
+    let world = World::default();
+    let own = Own::new(&world, "otp_both_count").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        let dan = account("Dan", "editor").await?;
+        let mut dans = Browser::new(&app);
+        dans.sign_in(&dan).await;
+        sets_up_an_app(&mut dans).await;
+        let mut dans = Browser::new(&app);
+        dans.sign_in(&dan).await.assert_redirect_to(CODE);
+        dans.type_code("app", "000000").await.assert_guest();
+        let browser: Option<String> = db::table("otp_tries").value("browser").await?;
+        db::table("otp_tries").delete().await?;
+
+        let mut gives_up = db::begin().await?;
+        let count = db::values! { user_id: dan.id, browser: browser, wrong: 1, last_at: laravel::now().timestamp() };
+        gives_up
+            .scope(async |_| db::table("otp_tries").insert(count).await)
+            .await?;
+        let wrong = || dans.cookies(app.post(CODE).form([("way", "app"), ("code", "000000")]));
+        let gives_up = async {
+            while gives_up.scope(async |_| waiting().await).await? < 2 {}
+
+            gives_up.rollback().await
+        };
+        let (given_up, one, other) = join3(gives_up, wrong().into_future(), wrong().into_future()).await;
+        given_up?;
+        for told in [one, other] {
+            told.assert_redirect_to(CODE).assert_guest();
+        }
+        assert_eq!(db::table("otp_tries").pluck::<i64>("wrong").await?, [2]);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
+/// How many other transactions wait for the one this is asked in. SQLite doesn't tell: there one waits before its first
+/// statement, and is given half a second to come to it.
+async fn waiting() -> laravel::Result<i64> {
+    let (after, waiting) = match database().0.as_str() {
+        "sqlite" => (500, "select 99"),
+        "postgres" => (
+            10,
+            "select count(*) from pg_locks where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))",
+        ),
+        // The two look again no sooner than a tenth of a second after they were asked last.
+        _ => (
+            150,
+            "select count(*) from information_schema.innodb_trx one join information_schema.processlist theirs \
+             on theirs.id = one.trx_mysql_thread_id where one.trx_state = 'LOCK WAIT' and theirs.db = database()",
+        ),
+    };
+    laravel::task::sleep(after.milliseconds()).await;
+    let waiting: Option<i64> = db::default_connection()?.query(waiting).scalar().await?;
+
+    Ok(waiting.unwrap_or(0))
 }
 
 /// An import writes rows that belong to somebody, in a transaction that goes on. The database holds their account for

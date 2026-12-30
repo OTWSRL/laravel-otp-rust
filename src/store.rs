@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use laravel::db::{self, Builder, col, exists, values};
 use laravel::time::{Timestamp, ToSpan};
-use otwdesign_admin::{Held, Invalid, Person, Values, Visit, change_within};
+use otwdesign_admin::{Held, Invalid, Person, Unmade, Values, Visit, change_within};
 
 use crate::channel::Purpose;
 use crate::names::APP;
@@ -263,18 +263,24 @@ fn again_after(began: Duration) -> i64 {
     i64::from(TRIED_AFTER + began.subsec_micros() % OR_LATER)
 }
 
-/// Does `change`, and does it again for a while when it found somebody's account held ([`Held`]). It holds nothing
-/// between the times, no connection either.
+/// Does `change`, and does it again for a while when it found somebody's account held ([`Held`]), or when another change was
+/// in its way and the database undid it. It holds nothing between the times, no connection either. Nothing belongs in
+/// `change` but statements.
 pub(crate) async fn tried<T, F: Future<Output = laravel::Result<T>>>(change: impl Fn() -> F) -> laravel::Result<T> {
     let began = Instant::now();
     loop {
         match change().await {
-            Err(error) if error.is::<Held>() && began.elapsed() < TRIED_FOR => {
+            Err(error) if is_anothers(&error) && began.elapsed() < TRIED_FOR => {
                 laravel::task::sleep(again_after(began.elapsed()).milliseconds()).await;
             }
             ended => return ended,
         }
     }
+}
+
+/// Whether a change came to nothing for another's sake, and nothing of it is kept.
+fn is_anothers(error: &laravel::Error) -> bool {
+    error.is::<Held>() || Unmade::of(error) == Some(Unmade::InTheWay)
 }
 
 /// Does something about `person` in a change of its own, and gives `None` when they are gone. Every statement of a

@@ -140,7 +140,7 @@ test('email is set up, sends a code at the sign-in, and remembers a browser wher
     await row(page, 'Email').getByRole('button', { name: 'Remove' }).click();
     await section(page).getByLabel('Your password').fill(PASSWORD);
     await section(page).getByLabel('Your password').press('Enter');
-    await expect(section(page).getByRole('alert')).toContainText('Reload the page');
+    await expect(section(page).getByRole('alert')).toContainText('A code is needed first, so nothing was changed.');
     await page.reload();
     await expect(page).toHaveURL('/admin/login/code');
     await page.getByRole('button', { name: 'Backup code' }).click();
@@ -194,14 +194,25 @@ test('a way that is removed asks every other browser again, and the one it was r
     await expect(reads).toHaveURL('/admin/users');
     await reads.close();
     await updates(other);
-    await expect(other).toHaveURL('/admin/login/code');
-    await other.getByRole('button', { name: 'Send a code' }).click();
-    await expect(other.getByText('Enter the 6-digit code we sent to i•••@example.test.')).toBeVisible();
-    await other.getByLabel('Code').fill(await codeSentTo(account('ivy'), 2));
-    await other.getByRole('button', { name: 'Verify' }).click();
-    await expect(other).toHaveURL('/admin/profile');
-    await expect(name(other)).toHaveValue('Ivy Here');
-    await name(other).fill('Ivy Elsewhere');
+    const first = other.locator('.lost').getByRole('alert');
+    await expect(first).toContainText('A code is needed first, so nothing was saved.');
+    const [asks] = await Promise.all([other.waitForEvent('popup'), first.getByRole('link', { name: 'Type the code' }).click()]);
+    await expect(asks).toHaveURL('/admin/login/code');
+    await asks.getByRole('button', { name: 'Send a code' }).click();
+    await expect(asks.getByText('Enter the 6-digit code we sent to i•••@example.test.')).toBeVisible();
+    await asks.getByLabel('Code').fill(await codeSentTo(account('ivy'), 2));
+    await asks.getByRole('button', { name: 'Verify' }).click();
+    await expect(asks.locator('#adminmenu')).toBeVisible();
+    await asks.close();
+    // What was typed stood there all the while. The same press goes through now, and finds the name that was saved elsewhere.
+    await expect(name(other)).toHaveValue('Ivy Elsewhere');
+    await updates(other);
+    await expect(other.getByRole('alert')).toContainText('What you typed is still here.');
+    await expect(name(other)).toHaveValue('Ivy Elsewhere');
+    other.once('dialog', (dialog) => {
+        expect(dialog.message()).toBe('Somebody else changed Name as well. Save yours in their place?');
+        void dialog.accept();
+    });
     await updates(other);
     await expect(other.getByText('Profile updated.')).toBeVisible();
     expect(heard).toEqual([[], []]);

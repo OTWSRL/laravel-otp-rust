@@ -118,8 +118,8 @@ is nothing left to ask for, as after the last way was removed, the others go on 
 must use a code, they are asked for one by email.
 
 - A form that is open there loses nothing by itself: its autosave is refused, the form says that what is typed isn't being
-  kept, and once a code is typed in another tab the next autosave takes all of it. Whoever presses Save first types the code
-  and comes back to the form as it was kept last.
+  kept, and once a code is typed in another tab the next autosave takes all of it. Whoever presses Save is told that a code
+  is needed first, with a link to where it is typed. The form stays as it is, and the same press saves it after that.
 - It signs nobody out. A new password does, at once: from Profile every other session, and from Edit User every one of that
   person's. That is what to do when somebody else may be signed in, and the section says so.
 - New backup codes, a second way beside the first and fewer days in the settings take nothing away from whoever is signed

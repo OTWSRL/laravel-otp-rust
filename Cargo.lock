@@ -2773,6 +2773,7 @@ dependencies = [
  "form_urlencoded",
  "hmac",
  "http-body-util",
+ "ipnet",
  "laravel-rust",
  "laravel-rust-core",
  "laravel-rust-http",

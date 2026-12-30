@@ -1294,10 +1294,19 @@ async fn a_column_that_is_added_to_the_users_stops_nobody() -> laravel::Result<(
     own.drop(&app).await
 }
 
-/// Somebody's session presses "Send a code" in an even rhythm, on a site where others sign in as well, so that each
-/// press waits a moment for its turn and the next one comes before it is through. A manager gives that person a new
-/// password meanwhile, and it is there at once: on PostgreSQL what a sign-in writes holds the account against its deletion
-/// and nothing else. The other servers have one lock for all of it.
+/// How many statements wait for the settings' row at this moment, on PostgreSQL. Whoever sends a code has the account by then.
+async fn wait_for_the_settings() -> laravel::Result<i64> {
+    let asks = "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and \
+                query like '%otp_settings%'";
+    let many: Option<i64> = db::default_connection()?.query(asks).scalar().await?;
+
+    Ok(many.unwrap_or_default())
+}
+
+/// Somebody's session presses "Send a code" in an even rhythm, while somebody else has the settings' row, which each press
+/// waits for: none of them is through before the next one comes. A manager gives that person a new password meanwhile, and
+/// it is there at once: on PostgreSQL what a sign-in writes holds the account against its deletion and nothing else. The
+/// other servers have one lock for all of it.
 #[laravel::test]
 async fn a_new_password_waits_for_nobody_who_presses_again_and_again() -> laravel::Result<()> {
     if database().0 != "postgres" {
@@ -1326,8 +1335,8 @@ async fn a_new_password_waits_for_nobody_who_presses_again_and_again() -> larave
         ]
         .map(|(name, value)| (name.to_owned(), value.to_owned()));
 
-        const EVERY: i64 = 40;
-        const PRESSES: i64 = 170;
+        const EVERY: i64 = 100;
+        const PRESSES: i64 = 12;
         let presses = (0..PRESSES).map(|nth| {
             let press = elis.cookies(app.post(format!("{CODE}/send")).form(vec![("way", "email")]));
 
@@ -1337,29 +1346,27 @@ async fn a_new_password_waits_for_nobody_who_presses_again_and_again() -> larave
                 press.await
             }
         });
-        let others = async {
-            let began = Instant::now();
-            while began.elapsed().as_millis() < (PRESSES * EVERY) as u128 {
-                let mut signs_in = db::begin().await?;
-                let turn = db::table("otp_settings").lock_for_update();
-                signs_in.scope(async |_| turn.value::<i64>("id").await).await?;
-                laravel::task::sleep(200.milliseconds()).await;
-                signs_in.commit().await?;
-                laravel::task::sleep(10.milliseconds()).await;
-            }
+        let mut has_the_row = db::begin().await?;
+        let row = db::table("otp_settings").lock_for_update();
+        has_the_row.scope(async |_| row.value::<i64>("id").await).await?;
+        let lets_go = async {
+            laravel::task::sleep(4.seconds()).await;
 
-            Ok::<_, laravel::Error>(())
+            has_the_row.commit().await
         };
         let gives = async {
             laravel::task::sleep(1.seconds()).await;
+            let before = wait_for_the_settings().await?;
             let began = Instant::now();
             adas.put(&path, &form).await;
+            let took = began.elapsed().as_millis();
 
-            began.elapsed().as_millis()
+            Ok::<_, laravel::Error>((took, before.min(wait_for_the_settings().await?)))
         };
         let presses = futures_util::future::join_all(presses);
-        let (pressed, others, took) = futures_util::future::join3(presses, others, gives).await;
-        others?;
+        let (pressed, let_go, given) = futures_util::future::join3(presses, lets_go, gives).await;
+        let_go?;
+        let (took, stood) = given?;
         let there = Account::find_or_fail(eli.id).await?;
         assert!(
             laravel::hash::check("a-new-password-1", &there.password).await,
@@ -1367,6 +1374,10 @@ async fn a_new_password_waits_for_nobody_who_presses_again_and_again() -> larave
             said(adas.last())
         );
         assert!(took < 2_000, "the new password waited for {took} ms");
+        assert!(
+            stood > 0,
+            "no press was on its way as the password was made: this says nothing"
+        );
         let failed = pressed.iter().filter(|answer| answer.status().as_u16() >= 500);
         assert_eq!(failed.count(), 0, "a press failed");
 

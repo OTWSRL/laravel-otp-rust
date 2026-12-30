@@ -96,6 +96,12 @@ async fn backup_codes_stand_in_for_a_way_that_can_t_be_used() -> laravel::Result
         let codes = sets_up_email(&mut browser, &world).await;
         assert_eq!((codes.len(), rows("otp_backup_codes").await?), (10, 10));
 
+        // Whoever can't get a code by any of the ways is told who helps, also where the ways work.
+        let mut lost = Browser::new(&app);
+        lost.sign_in(&ada).await.assert_redirect_to(CODE).assert_guest();
+        assert_eq!(lost.ways().await, ["app", "email", "backup"]);
+        assert_eq!(lost.page(CODE).await["props"]["options"]["note"], WHO_HELPS);
+
         // Somebody whose ways are all switched off needs a code all the same.
         settings(&json!({ "way_app": "", "way_email": "" })).await?;
         let mut later = Browser::new(&app);
@@ -103,7 +109,7 @@ async fn backup_codes_stand_in_for_a_way_that_can_t_be_used() -> laravel::Result
         assert_eq!(later.ways().await, ["backup"]);
         assert_eq!(
             later.page(CODE).await["props"]["options"]["note"],
-            "Not available right now: your authenticator app, Email."
+            format!("Not available right now: your authenticator app, Email. {WHO_HELPS}")
         );
         // A way that is off is none, whatever is typed for it.
         app.travel(30.seconds());

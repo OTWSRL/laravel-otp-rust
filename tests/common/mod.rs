@@ -29,6 +29,9 @@ laravel::db::migrations!(fn migrations = "tests/migrations");
 
 pub const PASSWORD: &str = "correct-horse-battery";
 pub const CODE: &str = "/admin/login/code";
+/// What the page for a code says to somebody who can't get one.
+pub const WHO_HELPS: &str = "Can't get a code? Ask somebody who manages users to reset your two-step sign-in. Whoever runs \
+                             the server can do it too, with the command otp:reset.";
 pub const SECTION: &str = "/admin/profile/sections/two_step";
 pub const SETTINGS: &str = "/admin/settings/two-step";
 

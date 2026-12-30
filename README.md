@@ -222,6 +222,8 @@ statement that reads a person's ways, so a sign-in costs one statement and not t
 
 ## Somebody who can't get in
 
+The page that asks for a code says whom to ask, also to somebody who has ways and gets a code by none of them.
+
 - **A manager** presses "Reset two-step sign-in" on Edit User, with their own password. It takes the person's ways,
   backup codes and remembered browsers away, and tells them by email. A code by email counts again after it, also
   [after a lost password](#after-a-lost-password).

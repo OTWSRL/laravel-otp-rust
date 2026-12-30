@@ -182,7 +182,8 @@ test('a way that is removed asks every other browser again, and the one it was r
     await section(page).getByLabel('Your password').fill(PASSWORD);
     await section(page).getByLabel('Your password').press('Enter');
     await expect(section(page).getByRole('status')).toHaveText(
-        'Authenticator app was removed from your sign-in. Your other browsers are asked for a code again.',
+        'Authenticator app was removed from your sign-in. Your other browsers are asked for a code again soon, ' +
+            'and so is this one if you ticked "Don\'t ask again" in it.',
     );
     await name(page).fill('Ivy Here');
     await updates(page);

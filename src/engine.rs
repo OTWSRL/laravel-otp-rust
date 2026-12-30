@@ -267,7 +267,7 @@ pub(crate) enum Stand {
 
 /// What somebody can do whom nothing on the page helps. Whoever runs the server is named last: on a site
 /// with one administrator, that is the way in.
-const WHO_HELPS: &str = "Ask somebody who manages users to reset your two-step sign-in. Whoever runs the server can do it \
+pub(crate) const WHO_HELPS: &str = "Ask somebody who manages users to reset your two-step sign-in. Whoever runs the server can do it \
                          too, with the command otp:reset.";
 
 pub(crate) async fn stand(person: &Person, state: &State) -> laravel::Result<Stand> {

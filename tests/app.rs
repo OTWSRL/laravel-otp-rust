@@ -288,7 +288,8 @@ async fn a_way_is_removed_with_the_password_and_the_last_one_takes_all_with_it()
         let gone = browser.press_with_password("remove", json!({ "way": "app" })).await;
         assert_eq!(
             gone.said(),
-            "Authenticator app was removed from your sign-in. Your other browsers are asked for a code again."
+            "Authenticator app was removed from your sign-in. Your other browsers are asked for a code again soon, \
+             and so is this one if you ticked \"Don't ask again\" in it."
         );
         assert_eq!(world.told_of().await, "[Acme] Two-step sign-in: a way was removed");
         assert_eq!((rows("otp_methods").await?, rows("otp_backup_codes").await?), (1, 10));

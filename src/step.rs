@@ -3,7 +3,7 @@
 use laravel::db::Builder;
 use otwdesign_admin::{Checked, Person, Sending, SignInStep, Visit, Way, Ways};
 
-use crate::engine::Stand;
+use crate::engine::{Stand, WHO_HELPS};
 use crate::names::{APP, BACKUP};
 use crate::{engine, people, store};
 
@@ -55,10 +55,10 @@ impl SignInStep for TwoStep {
         }
         let ways = Ways::of(ways).remember_for(days).marked(state.mark);
 
-        Ok(match out.words() {
-            Some(out) => ways.say(out),
-            None => ways,
-        })
+        // Also beside a way that works: somebody whose phone is lost still has it.
+        let out = out.words().map(|out| format!("{out} ")).unwrap_or_default();
+
+        Ok(ways.say(format!("{out}Can't get a code? {WHO_HELPS}")))
     }
 
     /// Whoever has a way set up, but for a browser of theirs that isn't to be asked. Once the site has switched this

@@ -251,7 +251,10 @@ async fn a_channel_that_is_out_of_order_lets_nobody_in_on_their_password() -> la
             assert!(!said(answer).contains("out of order"), "why is in the log");
             assert_eq!(next.ways().await, ["email", "backup"]);
             let page = next.page(CODE).await;
-            assert_eq!(page["props"]["options"]["note"], "Not available right now: Pager.");
+            assert_eq!(
+                page["props"]["options"]["note"],
+                format!("Not available right now: Pager. {WHO_HELPS}")
+            );
             next.type_code("email", &world.code())
                 .await
                 .assert_authenticated_as(&ada);

@@ -38,7 +38,10 @@ const TURNED_OFF: &str = "Set up, and turned off for everybody on this site: you
 const RULES_CHANGED: &str = "The site's settings for two-step sign-in were changed just now. Try again.";
 const TOO_MANY_CHANGES: &str = "You changed your two-step sign-in ten times within an hour, and were told of each by \
                                 email. Try again in an hour.";
-const OTHERS_ARE_ASKED: &str = "Your other browsers are asked for a code again.";
+const OTHERS_ARE_ASKED: &str = "Your other browsers are asked for a code again soon.";
+/// The same where the browser at work may be one that isn't asked at sign-in: it was let in for that, and is no longer.
+const ALL_ARE_ASKED: &str = "Your other browsers are asked for a code again soon, and so is this one if you ticked \"Don't ask \
+                             again\" in it.";
 const NO_CODE_CAME_YET: &str = "Your role must sign in with a code, and this is your last way to get one. Set up another \
                                 way first. When it is Email, a code that arrives there shows that they reach you.";
 
@@ -765,11 +768,7 @@ async fn remove(act: &Act) -> laravel::Result<Answer> {
     let why = match removed {
         Taken::Gone { mark, last } => {
             let done = format!("{label} was removed from your sign-in.");
-            let done = if last {
-                done
-            } else {
-                format!("{done} {OTHERS_ARE_ASKED}")
-            };
+            let done = if last { done } else { format!("{done} {ALL_ARE_ASKED}") };
 
             return Ok(Answer::done(done).marked(mark));
         }

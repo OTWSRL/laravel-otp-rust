@@ -14,6 +14,8 @@ use laravel::time::ToSpan;
 use serde_json::json;
 use spatie_permission::HasRoles;
 
+const ONE_WRITES: &str = "one connection writes there at a time, so nobody meets a transaction that goes on";
+
 const TABLES: [&str; 6] = [
     "otp_people",
     "otp_methods",
@@ -32,6 +34,7 @@ const TABLES: [&str; 6] = [
 #[laravel::test]
 async fn people_deleted_in_a_long_transaction_keep_nobody_from_signing_in() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -130,6 +133,7 @@ async fn people_deleted_in_a_long_transaction_keep_nobody_from_signing_in() -> l
 #[laravel::test]
 async fn whoever_is_deleted_or_changed_meanwhile_waits_alone() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -203,6 +207,7 @@ async fn whoever_is_deleted_or_changed_meanwhile_waits_alone() -> laravel::Resul
 #[laravel::test]
 async fn whoever_is_held_takes_nobodys_connection() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -372,6 +377,7 @@ async fn waiting() -> laravel::Result<i64> {
 #[laravel::test]
 async fn whoever_an_import_names_signs_in_meanwhile() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -423,6 +429,7 @@ async fn whoever_an_import_names_signs_in_meanwhile() -> laravel::Result<()> {
 #[laravel::test]
 async fn a_role_is_named_while_one_of_its_people_is_changed() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -512,6 +519,7 @@ async fn a_role_is_named_while_one_of_its_people_is_changed() -> laravel::Result
 #[laravel::test]
 async fn nobody_is_noted_who_is_deleted_as_a_role_is_named() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -567,6 +575,7 @@ async fn nobody_is_noted_who_is_deleted_as_a_role_is_named() -> laravel::Result<
 #[laravel::test]
 async fn whoever_is_held_and_presses_a_button_takes_nobodys_connection() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -675,6 +684,7 @@ async fn whoever_is_held_and_presses_a_button_takes_nobodys_connection() -> lara
 #[laravel::test]
 async fn whoever_lost_their_role_during_the_wait_begins_and_ends_no_set_up() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -746,6 +756,7 @@ async fn whoever_lost_their_role_during_the_wait_begins_and_ends_no_set_up() -> 
 #[laravel::test]
 async fn a_code_that_was_not_looked_at_is_no_try() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -815,6 +826,7 @@ async fn a_code_that_was_not_looked_at_is_no_try() -> laravel::Result<()> {
 #[laravel::test]
 async fn an_address_a_manager_gives_as_a_role_is_named_is_where_codes_go() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -879,6 +891,7 @@ async fn an_address_a_manager_gives_as_a_role_is_named_is_where_codes_go() -> la
 #[laravel::test]
 async fn a_reset_sees_the_address_that_is_changed_meanwhile() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -934,6 +947,7 @@ async fn a_reset_sees_the_address_that_is_changed_meanwhile() -> laravel::Result
 #[laravel::test]
 async fn whoever_is_held_and_takes_something_away_is_told_so() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -1032,6 +1046,7 @@ async fn whoever_is_held_and_takes_something_away_is_told_so() -> laravel::Resul
 #[laravel::test]
 async fn a_reset_of_somebody_who_goes_meanwhile_leaves_nothing_of_them() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -1080,6 +1095,7 @@ async fn a_reset_of_somebody_who_goes_meanwhile_leaves_nothing_of_them() -> lara
 #[laravel::test]
 async fn whoever_is_held_as_a_role_is_named_keeps_no_other_change_waiting() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -1142,6 +1158,7 @@ async fn whoever_is_held_as_a_role_is_named_keeps_no_other_change_waiting() -> l
 #[laravel::test]
 async fn whoever_is_held_for_long_as_a_role_is_named_is_given_up() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -1188,6 +1205,7 @@ async fn whoever_is_held_for_long_as_a_role_is_named_is_given_up() -> laravel::R
 #[laravel::test]
 async fn browsers_of_somebody_who_is_held_keep_no_sign_in_waiting() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -1265,6 +1283,7 @@ async fn browsers_of_somebody_who_is_held_keep_no_sign_in_waiting() -> laravel::
 #[laravel::test]
 async fn what_is_old_of_somebody_who_is_held_keeps_nobody_waiting() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -1317,6 +1336,7 @@ async fn what_is_old_of_somebody_who_is_held_keeps_nobody_waiting() -> laravel::
 #[laravel::test]
 async fn a_column_that_is_added_to_the_users_stops_nobody() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -1439,6 +1459,7 @@ async fn a_new_password_waits_for_no_code_that_is_written_down() -> laravel::Res
 #[laravel::test]
 async fn whoever_presses_again_and_again_stays_in_nobodys_way() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -1536,6 +1557,7 @@ async fn whoever_presses_again_and_again_stays_in_nobodys_way() -> laravel::Resu
 #[laravel::test]
 async fn of_two_presses_at_one_moment_one_sends_a_code() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();
@@ -1590,6 +1612,7 @@ async fn of_two_presses_at_one_moment_one_sends_a_code() -> laravel::Result<()> 
 #[laravel::test]
 async fn what_is_written_down_as_it_is_taken_away_goes_too() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out(ONE_WRITES);
         return Ok(());
     }
     let world = World::default();

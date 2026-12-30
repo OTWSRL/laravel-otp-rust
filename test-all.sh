@@ -141,10 +141,21 @@ if here; then
     cargo clippy --workspace --all-targets --locked -- -D warnings
 fi
 
+# Where the tests write down what they leave out on a database: `left_out` in tests/common/mod.rs.
+mkdir -p target
+OTP_TEST_LEFT_OUT=$PWD/target/left-out
+export OTP_TEST_LEFT_OUT
+: >"$OTP_TEST_LEFT_OUT"
+# It is said in a run's last lines, and fails nothing.
+say_left_out() {
+    [ -s "$OTP_TEST_LEFT_OUT" ] || return 0
+    printf '\nTests that passed left something out, %s times:\n' "$(grep -c '' "$OTP_TEST_LEFT_OUT")"
+    sort "$OTP_TEST_LEFT_OUT"
+}
+
 step "Rust tests on SQLite"
 if here; then cargo test --workspace --locked; fi
 
-mkdir -p target
 step "Two copies at the same moment, on SQLite"
 if here; then ./tests/races.sh sqlite; fi
 
@@ -178,6 +189,7 @@ LIST
 packed_crate
 
 if [ -n "$quick" ]; then
+    say_left_out
     printf '\nQuick: the three database servers and the browser tests were not run.\n'
     exit 0
 fi
@@ -276,6 +288,7 @@ if here; then
     E2E_ENGINES=all npx playwright test
 fi
 
+say_left_out
 if [ -n "$part" ]; then
     printf '\nPart %s of test-all.sh passed, on commit %s.\n' "$part" "$commit"
 else

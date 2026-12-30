@@ -4,6 +4,8 @@
 
 pub mod log;
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use laravel::auth::{Auth, Authenticatable, RememberToken};
@@ -397,6 +399,20 @@ impl Channel for Chat {
 }
 
 // ── The application ─────────────────────────────────────────────────────────────────────────
+
+/// Says that this test leaves something out on the database it runs on, and why: on the error stream, and in the list
+/// that `./test-all.sh` shows at its end.
+pub fn left_out(why: &str) {
+    let test = std::thread::current();
+    let test = test.name().unwrap_or("a test");
+    let line = format!("Left out on {}: {test}: {why}\n", database().0);
+    // Not by `eprintln!`, of which nothing is seen when the test passes.
+    let _ = std::io::stderr().write_all(line.as_bytes());
+    if let Some(list) = std::env::var_os("OTP_TEST_LEFT_OUT") {
+        let list = OpenOptions::new().create(true).append(true).open(list);
+        list.and_then(|mut list| list.write_all(line.as_bytes())).unwrap();
+    }
+}
 
 /// The database the tests run on: SQLite in memory, or the server that `OTP_TEST_DATABASE_URL`
 /// names, such as `mysql://root@127.0.0.1:33971/otp_tests`. On a server, the framework gives each

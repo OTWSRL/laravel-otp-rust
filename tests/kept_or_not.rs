@@ -63,6 +63,7 @@ fn carries(mut from: TcpStream, mut to: TcpStream, loses: Option<&AtomicBool>) {
 async fn a_reset_whose_answer_is_lost_is_told_as_one_that_may_have_been_made() -> laravel::Result<()> {
     let (connection, _) = database();
     if connection == "sqlite" {
+        left_out("it has no connection to lose");
         return Ok(());
     }
     keep_the_log();

@@ -1294,22 +1294,84 @@ async fn a_column_that_is_added_to_the_users_stops_nobody() -> laravel::Result<(
     own.drop(&app).await
 }
 
-/// How many statements wait for the settings' row at this moment, on PostgreSQL. Whoever sends a code has the account by then.
-async fn wait_for_the_settings() -> laravel::Result<i64> {
-    let asks = "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and \
-                query like '%otp_settings%'";
-    let many: Option<i64> = db::default_connection()?.query(asks).scalar().await?;
+/// The fields of Edit User as they are, with these in the place of its own.
+async fn edited(browser: &mut Browser<'_>, person: &Account, (field, value): (&str, &str)) -> Vec<(String, String)> {
+    let page = browser.page(&format!("/admin/users/{}/edit", person.id)).await;
+    let holds = page["props"]["values"]["role"].as_str().expect("the role they hold");
 
-    Ok(many.unwrap_or_default())
+    [
+        ("name", &*person.name),
+        ("email", &*person.email),
+        ("password", ""),
+        ("role", holds),
+    ]
+    .map(|(name, there)| {
+        let value = if name == field { value } else { there };
+
+        (format!("values[{name}]"), value.to_owned())
+    })
+    .to_vec()
 }
 
-/// Somebody's session presses "Send a code" in an even rhythm, while somebody else has the settings' row, which each press
-/// waits for: none of them is through before the next one comes. A manager gives that person a new password meanwhile, and
-/// it is there at once: on PostgreSQL what a sign-in writes holds the account against its deletion and nothing else. The
-/// other servers have one lock for all of it.
+/// A code is sent to somebody on a server that takes three seconds to write it down, and a manager gives them a new
+/// password meanwhile. On PostgreSQL that is there at once: what a sign-in writes holds the account against its deletion and
+/// nothing else. The other servers have one lock for all of it.
 #[laravel::test]
-async fn a_new_password_waits_for_nobody_who_presses_again_and_again() -> laravel::Result<()> {
+async fn a_new_password_waits_for_no_code_that_is_written_down() -> laravel::Result<()> {
     if database().0 != "postgres" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_beside_a_code").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        settings(&json!({ "roles": role("editor").await? })).await?;
+        let ada = account("Ada", "administrator").await?;
+        let eli = account("Eli", "editor").await?;
+        let mut adas = Browser::new(&app);
+        adas.sign_in(&ada).await.assert_redirect_to("/admin");
+        // As the page sends a password: in quotes, as JSON.
+        let form = edited(&mut adas, &eli, ("password", "\"a-new-password-1\"")).await;
+        for sql in [
+            "create function takes_long() returns trigger language plpgsql as $$ begin perform pg_sleep(3); return new; \
+             end $$",
+            "create trigger slow after insert on otp_codes for each row execute procedure takes_long()",
+        ] {
+            db::default_connection()?.query(sql).unprepared().await?;
+        }
+
+        let mut elis = Browser::new(&app);
+        let signs_in = async {
+            let status = elis.sign_in(&eli).await.status().as_u16();
+
+            (status, Instant::now())
+        };
+        let gives = async {
+            laravel::task::sleep(1.seconds()).await;
+            adas.put(&format!("/admin/users/{}/edit", eli.id), &form).await;
+
+            Ok::<_, laravel::Error>((Instant::now(), Account::find_or_fail(eli.id).await?.password))
+        };
+        let ((signed_in, sent_at), given) = futures_util::future::join(signs_in, gives).await;
+        let (given_at, password) = given?;
+        assert!(laravel::hash::check("a-new-password-1", &password).await, "{}", said(adas.last()));
+        assert!(given_at < sent_at, "the new password waited for the code");
+        assert_eq!(signed_in, 302);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
+/// Somebody with half a sign-in presses "Send a code" in an even rhythm, while somebody else has the settings' row. A
+/// manager gives them a new password, another address, or deletes them, and waits for none of it: a press that can only be
+/// refused begins no change, so it waits for that row as little as anybody waits for it.
+#[laravel::test]
+async fn whoever_presses_again_and_again_stays_in_nobodys_way() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
         return Ok(());
     }
     let world = World::default();
@@ -1317,69 +1379,134 @@ async fn a_new_password_waits_for_nobody_who_presses_again_and_again() -> larave
     let app = Own::served_with(&world, &own.url, "40");
     app.command("migrate --force").await.assert_exit_code(0);
     app.scope(async || {
+        const EVERY: i64 = 100;
+        const BEFORE: usize = 10;
+        const PRESSES: i64 = 12;
         settings(&json!({ "roles": role("editor").await? })).await?;
         let ada = account("Ada", "administrator").await?;
-        let eli = account("Eli", "editor").await?;
-        let (mut adas, mut elis) = (Browser::new(&app), Browser::new(&app));
+        let mut adas = Browser::new(&app);
         adas.sign_in(&ada).await.assert_redirect_to("/admin");
-        elis.sign_in(&eli).await.assert_redirect_to(CODE);
-        let path = format!("/admin/users/{}/edit", eli.id);
-        let page = adas.page(&path).await;
-        let holds = page["props"]["values"]["role"].as_str().expect("the role they hold");
-        let form = [
-            ("values[name]", "Eli"),
-            ("values[email]", &*eli.email),
-            // As the page sends a password: in quotes, as JSON.
-            ("values[password]", "\"a-new-password-1\""),
-            ("values[role]", holds),
-        ]
-        .map(|(name, value)| (name.to_owned(), value.to_owned()));
 
-        const EVERY: i64 = 100;
-        const PRESSES: i64 = 12;
-        let presses = (0..PRESSES).map(|nth| {
-            let press = elis.cookies(app.post(format!("{CODE}/send")).form(vec![("way", "email")]));
+        for (name, change) in [("Eli", "password"), ("Eve", "email"), ("Fay", "deletion")] {
+            let person = account(name, "editor").await?;
+            let mut theirs = Browser::new(&app);
+            // This one sends a code, so each press within the minute is refused.
+            theirs.sign_in(&person).await.assert_redirect_to(CODE);
+            let value = match change {
+                "password" => "\"a-new-password-1\"".to_owned(),
+                _ => format!("{}@given.test", name.to_lowercase()),
+            };
+            let form = edited(&mut adas, &person, (change, &value)).await;
+            let presses = (0..PRESSES).map(|nth| {
+                let press = theirs.cookies(app.post(format!("{CODE}/send")).form(vec![("way", "email")]));
 
-            async move {
-                laravel::task::sleep((nth * EVERY).milliseconds()).await;
+                async move {
+                    laravel::task::sleep((nth * EVERY).milliseconds()).await;
 
-                press.await
-            }
-        });
-        let mut has_the_row = db::begin().await?;
-        let row = db::table("otp_settings").lock_for_update();
-        has_the_row.scope(async |_| row.value::<i64>("id").await).await?;
-        let lets_go = async {
-            laravel::task::sleep(4.seconds()).await;
+                    (press.await, Instant::now())
+                }
+            });
+            let mut has_the_row = db::begin().await?;
+            let row = db::table("otp_settings").lock_for_update();
+            has_the_row.scope(async |_| row.value::<i64>("id").await).await?;
+            let lets_go = async {
+                laravel::task::sleep(4.seconds()).await;
+                let until = Instant::now();
 
-            has_the_row.commit().await
-        };
-        let gives = async {
-            laravel::task::sleep(1.seconds()).await;
-            let before = wait_for_the_settings().await?;
+                has_the_row.commit().await.map(|()| until)
+            };
             let began = Instant::now();
-            adas.put(&path, &form).await;
-            let took = began.elapsed().as_millis();
+            let makes = async {
+                laravel::task::sleep((BEFORE as i64 * EVERY).milliseconds()).await;
+                if change == "deletion" {
+                    let ids = person.id.to_string();
+                    adas.post("/admin/users/bulk", &[("action", "delete"), ("ids[]", &ids)])
+                        .await;
+                } else {
+                    adas.put(&format!("/admin/users/{}/edit", person.id), &form).await;
+                }
+            };
+            // The answer to a deletion may wait for what is cleared away behind it. When it is made is what counts.
+            let is_seen = async {
+                while began.elapsed().as_secs() < 10 {
+                    let there = Account::find(person.id).await?;
+                    if there.is_none_or(|there| there.password != person.password || there.email != person.email) {
+                        break;
+                    }
+                    laravel::task::sleep(20.milliseconds()).await;
+                }
 
-            Ok::<_, laravel::Error>((took, before.min(wait_for_the_settings().await?)))
+                Ok::<_, laravel::Error>(began.elapsed().as_millis() - 1_000)
+            };
+            let presses = futures_util::future::join_all(presses);
+            let all = futures_util::future::join4(presses, lets_go, makes, is_seen);
+            let (pressed, let_go, (), took) = all.await;
+            let (until, took) = (let_go?, took?);
+            let there = Account::find(person.id).await?;
+            let is_made = match (&there, change) {
+                (Some(there), "password") => laravel::hash::check("a-new-password-1", &there.password).await,
+                (Some(there), "email") => there.email == value,
+                (there, _) => there.is_none(),
+            };
+            assert!(is_made, "{change}: not made after {took} ms: {:?}", said(adas.last()));
+            assert!(took < 2_000, "{change}: it waited for {took} ms");
+            let failed = pressed.iter().filter(|(answer, _)| answer.status().as_u16() >= 500);
+            assert_eq!(failed.count(), 0, "{change}: a press failed");
+            // One that comes after the change may be sent a code: none went to the new address yet.
+            let waited = pressed[..BEFORE].iter().filter(|(_, at)| *at >= until);
+            assert_eq!(waited.count(), 0, "{change}: a press waited for the settings' row");
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
+/// A minute after the last code "Send a code" is pressed in two tabs at the same moment. Both find that one may go out, and
+/// one does.
+#[laravel::test]
+async fn of_two_presses_at_one_moment_one_sends_a_code() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_two_presses").await?;
+    let app = Own::served(&world, &own.url);
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        settings(&json!({ "roles": role("editor").await? })).await?;
+        let eli = account("Eli", "editor").await?;
+        let (mut one, mut other) = (Browser::new(&app), Browser::new(&app));
+        for tab in [&mut one, &mut other] {
+            tab.sign_in(&eli).await.assert_redirect_to(CODE);
+        }
+        app.travel(61.seconds());
+        world.sent();
+        // The settings' row is somebody else's until both have read what was sent.
+        let mut signs_in = db::begin().await?;
+        let turn = db::table("otp_settings").lock_for_update();
+        signs_in.scope(async |_| turn.value::<i64>("id").await).await?;
+        let lets_go = async {
+            laravel::task::sleep(1.seconds()).await;
+            let until = Instant::now();
+
+            signs_in.commit().await.map(|()| until)
         };
-        let presses = futures_util::future::join_all(presses);
-        let (pressed, let_go, given) = futures_util::future::join3(presses, lets_go, gives).await;
-        let_go?;
-        let (took, stood) = given?;
-        let there = Account::find_or_fail(eli.id).await?;
+        let presses =
+            futures_util::future::join(async { (said(one.send_code("email").await), Instant::now()) }, async {
+                (said(other.send_code("email").await), Instant::now())
+            });
+        let (((one, one_at), (other, other_at)), let_go) = futures_util::future::join(presses, lets_go).await;
+        let until = let_go?;
         assert!(
-            laravel::hash::check("a-new-password-1", &there.password).await,
-            "nothing was changed after {took} ms: {:?}",
-            said(adas.last())
+            one_at.min(other_at) >= until,
+            "one of them was refused before the other sent any"
         );
-        assert!(took < 2_000, "the new password waited for {took} ms");
-        assert!(
-            stood > 0,
-            "no press was on its way as the password was made: this says nothing"
-        );
-        let failed = pressed.iter().filter(|answer| answer.status().as_u16() >= 500);
-        assert_eq!(failed.count(), 0, "a press failed");
+        assert_eq!(world.sent().len(), 1, "{one:?}, {other:?}");
+        let refused = [&one, &other].into_iter().filter(|said| said.contains("Wait a minute"));
+        assert_eq!(refused.count(), 1, "{one:?}, {other:?}");
 
         Ok::<_, laravel::Error>(())
     })
@@ -1390,6 +1517,9 @@ async fn a_new_password_waits_for_nobody_who_presses_again_and_again() -> larave
 
 /// A browser is remembered, or a code is sent, on a server that takes a second to write it down. Meanwhile "Forget them" is
 /// pressed, or a manager resets the person. That comes after it and takes it away: nothing of it is left.
+///
+/// That is the settings' row's doing on PostgreSQL alone, so only a run there says that everybody takes it. On MySQL and
+/// MariaDB a removal waits for a row that is being written in any case.
 #[laravel::test]
 async fn what_is_written_down_as_it_is_taken_away_goes_too() -> laravel::Result<()> {
     if database().0 == "sqlite" {

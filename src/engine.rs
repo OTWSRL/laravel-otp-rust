@@ -376,7 +376,7 @@ fn too_many(tries: &Tries) -> Option<String> {
 /// Sends a code for signing in, or says why not.
 pub(crate) async fn send(person: &Person, way: &str, visit: &Visit) -> laravel::Result<Sending> {
     let user = key(person)?;
-    let state = store::state(user, Some(visit)).await?;
+    let state = store::state_to_send(user, Some(visit), Purpose::SignIn).await?;
     if let Some(why) = too_many(&state.tries) {
         return Ok(Sending::Refused(why));
     }
@@ -391,7 +391,7 @@ pub(crate) async fn send(person: &Person, way: &str, visit: &Visit) -> laravel::
         known: state.tries.is_known(),
     };
 
-    Ok(match sent::send(person, letter).await? {
+    Ok(match sent::send(person, letter, &state.earlier).await? {
         Ok(()) => Sending::Sent,
         Err(refusal) => Sending::Refused(refusal.to_owned()),
     })

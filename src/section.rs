@@ -557,7 +557,7 @@ fn address_card(channel: &dyn AnyChannel, field: Field) -> Card {
 async fn send(act: &Act) -> laravel::Result<Answer> {
     let person = act.about().person();
     let user = engine::key(person)?;
-    let state = store::state(user, None).await?;
+    let state = store::state_to_send(user, None, Purpose::SetUp).await?;
     let Some(channel) = named(act, &state).await? else {
         return Ok(Answer::refused(Invalid::form(NOT_HERE)));
     };
@@ -592,7 +592,7 @@ async fn send(act: &Act) -> laravel::Result<Answer> {
         purpose: Purpose::SetUp,
         known: false,
     };
-    if let Err(refusal) = sent::send(person, letter).await? {
+    if let Err(refusal) = sent::send(person, letter, &state.earlier).await? {
         return Ok(Answer::refused(Invalid::form(refusal)));
     }
     let begun = begin(act, channel.id(), &address).await?;

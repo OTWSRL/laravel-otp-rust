@@ -10,12 +10,13 @@ use laravel::db::{self, Builder, col, exists, values};
 use laravel::time::{Timestamp, ToSpan};
 use otwdesign_admin::{Held, Invalid, Person, Values, Visit, change_within};
 
+use crate::channel::Purpose;
 use crate::names::APP;
 use crate::old;
 use crate::people::{self, May};
 use crate::rules::{ROW, Rules, TABLE};
 use crate::secrets::{self, BACKUP_CODES, Keys};
-use crate::sent;
+use crate::sent::{self, Earlier, Kind};
 use crate::tries::{self, Tries};
 
 const METHODS: &str = "otp_methods";
@@ -64,6 +65,8 @@ pub(crate) struct State {
     pub(crate) tries: Tries,
     /// Their mark: see [`people::both`].
     pub(crate) mark: String,
+    /// What they were sent within the hour, where a code is asked for: see [`state_to_send`].
+    pub(crate) earlier: Vec<Earlier>,
 }
 
 impl State {
@@ -77,7 +80,7 @@ impl State {
     }
 }
 
-#[derive(db::FromRow)]
+#[derive(db::FromRow, PartialEq)]
 struct Read {
     choices: String,
     method: Option<String>,
@@ -103,15 +106,26 @@ struct Read {
 ///
 /// Fails when the settings aren't there or can't be read, and with the database.
 pub(crate) async fn state(user: i64, visit: Option<&Visit>) -> laravel::Result<State> {
-    read(user, visit, None).await
+    read(user, visit, None, None).await
+}
+
+/// The same for whoever asks for a code, and in the same statement what they were sent within the hour that counts for it.
+/// That is ten at most.
+pub(crate) async fn state_to_send(user: i64, visit: Option<&Visit>, purpose: Purpose) -> laravel::Result<State> {
+    read(user, visit, None, Some(purpose)).await
 }
 
 /// The same as if the settings were `rules`: what is stored may be what can't be read.
 pub(crate) async fn state_under(user: i64, rules: &Rules) -> laravel::Result<State> {
-    read(user, None, Some(rules)).await
+    read(user, None, Some(rules), None).await
 }
 
-async fn read(user: i64, visit: Option<&Visit>, rules: Option<&Rules>) -> laravel::Result<State> {
+async fn read(
+    user: i64,
+    visit: Option<&Visit>,
+    rules: Option<&Rules>,
+    purpose: Option<Purpose>,
+) -> laravel::Result<State> {
     // No browser is kept under an empty name; wrong codes in one that isn't known are.
     let remembered_as = visit.and_then(Visit::browser).unwrap_or_default();
     let counted_as = visit.and_then(Visit::passed_before).unwrap_or_default();
@@ -119,7 +133,7 @@ async fn read(user: i64, visit: Option<&Visit>, rules: Option<&Rules>) -> larave
     let count = |rows: Builder| rows.select([col("*").count()]);
     let remembered = || of(BROWSERS).filter(col(format!("{BROWSERS}.expires_at")).gt(now()));
 
-    let rows: Vec<Read> = db::table(TABLE)
+    let read = db::table(TABLE)
         .left_join(METHODS, col(format!("{METHODS}.user_id")).eq(user))
         .left_join(people::TABLE, col(format!("{}.user_id", people::TABLE)).eq(user))
         .left_join(
@@ -147,9 +161,15 @@ async fn read(user: i64, visit: Option<&Visit>, rules: Option<&Rules>) -> larave
             col(format!("{}.mark", people::TABLE)).alias("theirs"),
         ))
         .order_by(col(format!("{METHODS}.id")).asc())
-        .use_write_connection()
-        .get()
-        .await?;
+        .use_write_connection();
+    let (rows, earlier): (Vec<Read>, _) = match purpose {
+        Some(purpose) => {
+            let known = !counted_as.is_empty();
+
+            Kind { purpose, known }.with_earlier(user, read).await?
+        }
+        None => (read.get().await?, Vec::new()),
+    };
     let Some(first) = rows.first() else {
         return Err(laravel::Error::msg(NO_SETTINGS));
     };
@@ -168,6 +188,7 @@ async fn read(user: i64, visit: Option<&Visit>, rules: Option<&Rules>) -> larave
         begun: first.begun.clone(),
         tries: Tries::read(user, counted_as, first.wrong, first.last_wrong_at),
         mark: people::both(first.everyone.as_deref(), first.theirs.as_deref()),
+        earlier,
         methods: rows
             .into_iter()
             .filter_map(|row| {

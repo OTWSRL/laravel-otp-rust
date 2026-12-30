@@ -256,6 +256,49 @@ async fn each_step_of_a_sign_in_and_each_screen_runs_what_is_written_here() -> l
     .await
 }
 
+/// "Send a code", pressed again within the minute, on the code page and as a way is set up. It reads what a press reads, and
+/// begins no change: that would hold the account, and the settings' row that everybody who is sent a code waits for.
+#[laravel::test]
+async fn a_press_that_is_refused_begins_no_change() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let queries = Queries::listen();
+        let mut browser = Browser::new(&app);
+        browser.sign_in(&ada).await;
+        queries.once_through().await;
+        browser.press("start", json!({ "way": "email" })).await;
+        world.sent();
+        for (after, sends, runs) in [(1, 0, 1), (61, 1, 8)] {
+            app.travel(after.seconds());
+            queries.take();
+            browser.press("send", json!({ "way": "email" })).await;
+            let own = queries.own();
+            assert_eq!(world.sent().len(), sends, "a set-up, after {after} s");
+            assert_eq!(own.len(), runs, "a set-up, after {after} s: {own:#?}");
+        }
+
+        app.travel(61.seconds());
+        sets_up_email(&mut browser, &world).await;
+        app.travel(61.seconds());
+        let mut next = Browser::new(&app);
+        next.sign_in(&ada).await;
+        world.sent();
+        for (after, sends, runs) in [(1, 0, 2), (61, 1, 6)] {
+            app.travel(after.seconds());
+            queries.take();
+            next.send_code("email").await;
+            let own = queries.own();
+            assert_eq!(world.sent().len(), sends, "a sign-in, after {after} s");
+            assert_eq!(own.len(), runs, "a sign-in, after {after} s: {own:#?}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 /// Whether a password came by mail is asked only where a code would go to the account's address, and
 /// once for a request.
 #[laravel::test]

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use laravel::db::{self, Condition, col, values};
+use laravel::db::{self, Builder, Condition, FromRow, Row, col, values};
 use laravel::time::{Timestamp, ToSpan};
 use otwdesign_admin::Person;
 
@@ -60,9 +60,80 @@ impl Letter {
     }
 }
 
+/// The codes that are counted together, for a sign-in or a set-up: see [`refusal`].
+#[derive(Clone, Copy)]
+pub(crate) struct Kind {
+    pub(crate) purpose: Purpose,
+    pub(crate) known: bool,
+}
+
+impl Kind {
+    /// Runs `read`, a statement about `user`, with the codes of this kind that they were sent within the hour in it. A row
+    /// comes once for each of them then; it is given once.
+    pub(crate) async fn with_earlier<T: FromRow + PartialEq + Send + 'static>(
+        self,
+        user: i64,
+        read: Builder,
+    ) -> laravel::Result<(Vec<T>, Vec<Earlier>)> {
+        let of = |name: &str| col(format!("{TABLE}.{name}"));
+        let theirs = of("user_id").eq(user)
+            & of("purpose").eq(self.purpose.name())
+            & of("known").eq(self.known)
+            & of("created_at").gt(now() - 1.hour());
+        let found: Vec<Beside<T>> = read
+            .left_join(TABLE, theirs)
+            .add_select((of("channel"), of("sent_to"), of("created_at").alias("sent_at")))
+            .get()
+            .await?;
+        let (mut rows, mut earlier) = (Vec::new(), Vec::new());
+        for Beside { row, code } in found {
+            if rows.last() != Some(&row) {
+                rows.push(row);
+            }
+            // The first row has them all, and each other one again.
+            if let Some((channel, sent_to, created_at)) = code.filter(|_| rows.len() == 1) {
+                earlier.push(Earlier {
+                    user_id: user,
+                    purpose: self.purpose.name().to_owned(),
+                    channel,
+                    sent_to,
+                    known: self.known,
+                    created_at,
+                });
+            }
+        }
+
+        Ok((rows, earlier))
+    }
+}
+
+/// What another statement reads, and a code beside it, where there is one.
+struct Beside<T> {
+    row: T,
+    code: Option<(String, String, Timestamp)>,
+}
+
+impl<T: FromRow> FromRow for Beside<T> {
+    fn from_row(row: &Row) -> laravel::Result<Self> {
+        let (channel, sent_to, at) = (
+            row.try_get("channel")?,
+            row.try_get("sent_to")?,
+            row.try_get("sent_at")?,
+        );
+        let code = Option::zip(channel, sent_to)
+            .zip(at)
+            .map(|((channel, sent_to), at)| (channel, sent_to, at));
+
+        Ok(Self {
+            row: T::from_row(row)?,
+            code,
+        })
+    }
+}
+
 /// A code that went out within the hour.
-#[derive(db::FromRow)]
-struct Earlier {
+#[derive(Clone, FromRow)]
+pub(crate) struct Earlier {
     user_id: i64,
     purpose: String,
     channel: String,
@@ -126,11 +197,23 @@ fn refusal(earlier: &[Earlier], letter: &Letter, sent_to: &str, limit: usize, no
 /// Makes a code and sends it, within the limits. The ones sent before go on working for as long as
 /// they do: were they to stop, whoever has the password could stop the code its owner is typing by
 /// asking for another. `Err` is a refusal, in words for the person.
-pub(crate) async fn send(person: &Person, letter: Letter) -> laravel::Result<Result<(), &'static str>> {
+///
+/// `earlier` is what they were sent within the hour, as it was read before. What that refuses already begins no change:
+/// one holds their account and takes the settings' row, and a button that is pressed without a pause would keep both from
+/// others. It only spares that. Whether a code goes out is for [`issues`] to say.
+pub(crate) async fn send(
+    person: &Person,
+    letter: Letter,
+    earlier: &[Earlier],
+) -> laravel::Result<Result<(), &'static str>> {
     let keys = Keys::of_the_application()?;
     let code = secrets::six_digits()?;
     let counted_as = letter.channel.counted_as(&letter.address);
     let sent_to = keys.hash(&["address", letter.channel.id(), &counted_as]);
+    // The site's own limit for set-ups counts everybody's, which aren't in here.
+    if let Some(refusal) = refusal(earlier, &letter, &sent_to, usize::MAX, now()) {
+        return Ok(Err(refusal));
+    }
     let hash = keys.hash(&letter.parts(&letter.user.to_string(), &counted_as, &code));
 
     let issued = store::about(person, || issues(letter.clone(), sent_to.clone(), hash.clone())).await?;

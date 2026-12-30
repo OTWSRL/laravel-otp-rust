@@ -109,9 +109,19 @@ jobs:
         if: matrix.part == 'browsers'
         # It takes a minute. One that hangs would last as long as the job may.
         timeout-minutes: 10
+        env:
+          ENGINES: chromium firefox webkit
         run: |
           npm ci --no-audit --no-fund
-          npx playwright install --with-deps chromium firefox webkit
+          npx playwright install $ENGINES
+          # What they need of the system. The archive next to these machines is now and then so slow that this would take an
+          # hour, so the second try goes to Ubuntu's own.
+          needs() { sudo env "PATH=$PATH" timeout 180 npx playwright install-deps $ENGINES; }
+          needs || {
+            sudo dpkg --configure -a
+            sudo sed -i 's/azure\.archive/archive/' /etc/apt/apt-mirrors.txt
+            needs
+          }
       # The script asks for the servers running and healthy, and starts none itself.
       - name: Servers
         if: matrix.servers != ''

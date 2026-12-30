@@ -1294,6 +1294,89 @@ async fn a_column_that_is_added_to_the_users_stops_nobody() -> laravel::Result<(
     own.drop(&app).await
 }
 
+/// Somebody's session presses "Send a code" in an even rhythm, on a site where others sign in as well, so that each
+/// press waits a moment for its turn and the next one comes before it is through. A manager gives that person a new
+/// password meanwhile, and it is there at once: on PostgreSQL what a sign-in writes holds the account against its deletion
+/// and nothing else. The other servers have one lock for all of it.
+#[laravel::test]
+async fn a_new_password_waits_for_nobody_who_presses_again_and_again() -> laravel::Result<()> {
+    if database().0 != "postgres" {
+        return Ok(());
+    }
+    let world = World::default();
+    let own = Own::new(&world, "otp_rhythm").await?;
+    let app = Own::served_with(&world, &own.url, "40");
+    app.command("migrate --force").await.assert_exit_code(0);
+    app.scope(async || {
+        settings(&json!({ "roles": role("editor").await? })).await?;
+        let ada = account("Ada", "administrator").await?;
+        let eli = account("Eli", "editor").await?;
+        let (mut adas, mut elis) = (Browser::new(&app), Browser::new(&app));
+        adas.sign_in(&ada).await.assert_redirect_to("/admin");
+        elis.sign_in(&eli).await.assert_redirect_to(CODE);
+        let path = format!("/admin/users/{}/edit", eli.id);
+        let page = adas.page(&path).await;
+        let holds = page["props"]["values"]["role"].as_str().expect("the role they hold");
+        let form = [
+            ("values[name]", "Eli"),
+            ("values[email]", &*eli.email),
+            // As the page sends a password: in quotes, as JSON.
+            ("values[password]", "\"a-new-password-1\""),
+            ("values[role]", holds),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+
+        const EVERY: i64 = 40;
+        const PRESSES: i64 = 170;
+        let presses = (0..PRESSES).map(|nth| {
+            let press = elis.cookies(app.post(&format!("{CODE}/send")).form(vec![("way", "email")]));
+
+            async move {
+                laravel::task::sleep((nth * EVERY).milliseconds()).await;
+
+                press.await
+            }
+        });
+        let others = async {
+            let began = Instant::now();
+            while began.elapsed().as_millis() < (PRESSES * EVERY) as u128 {
+                let mut signs_in = db::begin().await?;
+                let turn = db::table("otp_settings").lock_for_update();
+                signs_in.scope(async |_| turn.value::<i64>("id").await).await?;
+                laravel::task::sleep(200.milliseconds()).await;
+                signs_in.commit().await?;
+                laravel::task::sleep(10.milliseconds()).await;
+            }
+
+            Ok::<_, laravel::Error>(())
+        };
+        let gives = async {
+            laravel::task::sleep(1.seconds()).await;
+            let began = Instant::now();
+            adas.put(&path, &form).await;
+
+            began.elapsed().as_millis()
+        };
+        let presses = futures_util::future::join_all(presses);
+        let (pressed, others, took) = futures_util::future::join3(presses, others, gives).await;
+        others?;
+        let there = Account::find_or_fail(eli.id).await?;
+        assert!(
+            laravel::hash::check("a-new-password-1", &there.password).await,
+            "nothing was changed after {took} ms: {:?}",
+            said(adas.last())
+        );
+        assert!(took < 2_000, "the new password waited for {took} ms");
+        let failed = pressed.iter().filter(|answer| answer.status().as_u16() >= 500);
+        assert_eq!(failed.count(), 0, "a press failed");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    own.drop(&app).await
+}
+
 /// Two codes work, and a wrong one is being counted at them, at one after the other by their ids. What ends or removes
 /// them all comes in between, and waits until that is through. The one with the lower id was written later here, so the
 /// table and its index have them the other way round: were they taken as they are found, each would wait for the other.

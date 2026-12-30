@@ -262,6 +262,11 @@ pub(crate) async fn tried<T, F: Future<Output = laravel::Result<T>>>(change: imp
 /// Whoever is deleted leaves nothing here. Their account is held first, so that it is there until this is through, or
 /// is gone and nothing is written; and [`forget_the_rest`] removes what was written before that.
 ///
+/// It is for what is right whatever else is changed about them meanwhile. On PostgreSQL a new password and a role go
+/// along with it then, however often it is asked: whoever presses a button of a sign-in again and again keeps nobody
+/// from changing that account. What is right only while the account is as it is, or waits for a row that a new address
+/// takes, is for [`about_now`].
+///
 /// What the application does to somebody may take its time, and holds their account meanwhile, and in it whatever there
 /// is about them here. So the account isn't waited for: whoever waits has a connection, and one person in a few tabs would
 /// have all of them.
@@ -269,10 +274,21 @@ pub(crate) async fn about<T: Send + 'static, F>(person: &Person, done: impl Fn()
 where
     F: Future<Output = laravel::Result<T>> + Send + 'static,
 {
-    tried(|| about_now(person, done())).await
+    tried(|| {
+        let (person, done) = (person.clone(), done());
+
+        change_within(A_CHANGE_TAKES, async move {
+            if !person.stays_there().await? {
+                return Ok(None);
+            }
+
+            done.await.map(Some)
+        })
+    })
+    .await
 }
 
-/// The same, tried once.
+/// The same while nothing else is changed about them, tried once.
 pub(crate) async fn about_now<T: Send + 'static>(
     person: &Person,
     done: impl Future<Output = laravel::Result<T>> + Send + 'static,
@@ -289,20 +305,21 @@ pub(crate) async fn about_now<T: Send + 'static>(
     .await
 }
 
-/// The same behind the settings' row, for what is written about `person`. The account comes first: everybody who is sent a
-/// code waits for that row, so nobody has it who may have to wait for somebody's account.
+/// Writes in `person`'s own row, behind the settings' row. The account comes first: everybody who is sent a code waits
+/// for the settings' row, so nobody has it who may have to wait for somebody's account, nor for that row of theirs. The
+/// application takes it when it changes their address, in a transaction that goes on for as long as it likes.
 pub(crate) async fn note<T: Send + 'static, F>(person: &Person, written: impl Fn() -> F) -> laravel::Result<Option<T>>
 where
     F: Future<Output = laravel::Result<T>> + Send + 'static,
 {
-    about(person, || {
+    tried(|| {
         let written = written();
 
-        async move {
+        about_now(person, async move {
             hold_unread().await?;
 
             written.await
-        }
+        })
     })
     .await
 }
@@ -311,7 +328,7 @@ where
 /// that is made through the admin, which waits for the account with a connection, and a place of the few there are: whoever
 /// is held would wait so for as long as that takes, and hear nothing of why.
 pub(crate) async fn is_free(person: &Person) -> laravel::Result<()> {
-    about(person, || async { Ok(()) }).await.map(drop)
+    tried(|| about_now(person, async { Ok(()) })).await.map(drop)
 }
 
 /// Stores the settings, and gives the rules there were and there are. Inside the admin's transaction

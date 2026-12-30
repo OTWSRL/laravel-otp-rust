@@ -332,7 +332,7 @@ async fn somebody_without_a_mark_of_their_own_goes_on() -> laravel::Result<()> {
     .await
 }
 
-/// While the site has it switched off nobody is asked for anything, and what was changed meanwhile counts once it is on.
+/// While the site has it switched off nobody is asked for anything, and the database isn't either.
 #[laravel::test]
 async fn switched_off_asks_nobody() -> laravel::Result<()> {
     let world = World::default();
@@ -346,6 +346,7 @@ async fn switched_off_asks_nobody() -> laravel::Result<()> {
         db::table("otp_people")
             .update(db::values! { mark: "another-mark" })
             .await?;
+        let queries = Queries::listen();
         for browser in [&mut hers, &mut other] {
             assert_eq!(saves(&app, browser).await, 200);
         }
@@ -354,6 +355,8 @@ async fn switched_off_asks_nobody() -> laravel::Result<()> {
             browser.get("/admin/roles").await.assert_ok();
             assert_eq!(saves(&app, browser).await, 200);
         }
+        let asked = queries.take();
+        assert!(!asked.iter().any(|sql| sql.contains("otp_")), "{asked:#?}");
 
         Ok(())
     })

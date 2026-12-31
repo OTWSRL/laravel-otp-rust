@@ -13,7 +13,10 @@
 # passed on one commit, which is what the last line of each names. `parts_of` below says which step is in
 # which, and `servers_of` which servers a part asks for. On GitHub each is a job of its own.
 #
-# The whole script then runs the Rust tests and the races on PostgreSQL, MySQL and MariaDB, the
+# The whole script then checks the package and the example site with the oldest Rust that Cargo.toml promises
+# (tests/oldest-rust.sh), which has to be installed: without it the script stops and says how.
+#
+# It runs the Rust tests and the races on PostgreSQL, MySQL and MariaDB, the
 # Rust tests on PostgreSQL 11 too, which knows less of what a migration and a change ask, and on
 # MariaDB 10.6, the oldest the framework runs on, and the browser tests in Chromium, Firefox and
 # WebKit.
@@ -69,6 +72,7 @@ parts_of() {
         "Rust tests on mariadb" | "Two copies at the same moment, on mariadb") echo mariadb ;;
         # On SQLite, and on the servers that have no part of their own.
         "Rust: format, lint" | \
+            "The oldest Rust that Cargo.toml promises" | \
             "Rust tests on "* | \
             "Two copies at the same moment, on "* | \
             "What the crate would publish") echo rust ;;
@@ -193,6 +197,11 @@ if [ -n "$quick" ]; then
     printf '\nQuick: the three database servers and the browser tests were not run.\n'
     exit 0
 fi
+
+step "The oldest Rust that Cargo.toml promises"
+# Before the long part: a machine that doesn't have it is told so at once.
+if here; then ./tests/oldest-rust.sh; fi
+
 servers=$(servers_of "$part")
 
 step "The servers: PostgreSQL, MySQL and MariaDB"

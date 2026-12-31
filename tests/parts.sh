@@ -51,7 +51,7 @@ case "$*" in "rev-parse --short HEAD") echo abc1234 ;; esac
 STANDIN
 chmod +x "$work/bin/"* "$work/e2e/serve.sh"
 for tool in cargo npm npx; do ln -s stand-in "$work/bin/$tool"; done
-for file in tests/races.sh tests/parts.sh; do
+for file in tests/races.sh tests/oldest-rust.sh tests/parts.sh; do
     ln -s ../bin/stand-in "$work/$file"
 done
 

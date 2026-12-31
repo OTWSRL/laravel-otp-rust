@@ -1,6 +1,6 @@
-# Everything here is what ./test-all.sh runs on a developer's machine: the lock file, format, lint, the Rust
-# tests and two racing copies of the example site on SQLite, PostgreSQL, MySQL and MariaDB, and the browser tests in three
-# engines.
+# Everything here is what ./test-all.sh runs on a developer's machine: the lock file, format, lint, the
+# oldest Rust that Cargo.toml promises, the Rust tests and two racing copies of the example site on SQLite, PostgreSQL,
+# MySQL and MariaDB, and the browser tests in three engines.
 #
 # Each part that script names is a job of its own, and they run side by side. tests/parts.sh holds that no step falls
 # between the parts, and that each job starts the servers its part asks for and no others.
@@ -98,6 +98,10 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+      # Beside the newest. Which one it is stands in Cargo.toml and nowhere else.
+      - name: The oldest Rust that Cargo.toml promises
+        if: matrix.part == 'rust'
+        run: rustup toolchain install "$(./tests/oldest-rust.sh --which)" --profile minimal --no-self-update
       # The registry's crates and what was built of them, by the lock file. One job on main writes it, and every other
       # one reads it: a repository has 10 GB for all of its caches.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -127,6 +131,9 @@ jobs:
         if: matrix.servers != ''
         run: docker compose -p otp-tests -f tests/databases.yml up -d --wait ${{ matrix.servers }}
       - run: ./test-all.sh --part ${{ matrix.part }}
+      # The cache would keep this build as well, and every part would load what one part uses.
+      - if: matrix.part == 'rust'
+        run: rm -r target/oldest-rust
       - name: What is left of the disk
         if: always()
         working-directory: /

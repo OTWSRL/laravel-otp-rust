@@ -52,7 +52,7 @@ laravel = { package = "laravel-rust", version = "0.7", default-features = false,
 ] }
 futures-util = "0.3.7"
 serde_json = "1.0.157"
-spatie-laravel-permission = "0.1.7"
+spatie-laravel-permission = "0.1.9"
 
 [lints.rust]
 unsafe_code = "forbid"

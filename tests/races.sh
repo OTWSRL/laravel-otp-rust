@@ -20,6 +20,8 @@ done
 # The test accounts' password: it exists only in the throwaway database.
 E2E_PASSWORD=$(sed -n "s/^export const PASSWORD = '\(.*\)';$/\1/p" playwright.config.ts)
 export E2E_PASSWORD
+# Cargo may build in another folder.
+mkdir -p target
 E2E_DATABASE="$database" E2E_CROWD=130 ./e2e/serve.sh prepare > target/races-prepare.log 2>&1 || {
     cat target/races-prepare.log >&2
     exit 1
@@ -55,11 +57,9 @@ for pid in $pids; do
 done
 status=0
 python3 -I tests/races.py "$database" "$@" || status=$?
-# An answer that was an error is one the log explains. But for one: the framework counts a sign-in in its cache table,
-# where MySQL may end one of two that count the same thing at once. That one is refused, and nobody is let in by it. And
-# but for the one line the last round is about.
+# An answer that was an error is one the log explains. But for the one line the last round is about.
 if grep -hE ' ERROR ' target/races-8981.log target/races-8982.log |
-    grep -vE 'Deadlock found.*SQL: insert ignore into `cache`|the address of 1 of its people isn.t noted'; then
+    grep -v "the address of 1 of its people isn't noted"; then
     echo "The copies logged the errors above on $database." >&2
     status=1
 fi

@@ -78,6 +78,16 @@ if !otwdesign_admin::has_passed_sign_in_step(&request, &me).await? {
 [Where a code goes](#where-a-code-goes) says what this package does by itself when a page doesn't ask, and where that
 ends.
 
+## Upgrading from 0.1
+
+- **Whoever is signed in by a code is asked for one once more,** at their next change or at a page within a quarter of an hour. What
+  stands typed in a form that is open meanwhile can be lost: ask everybody to save before the site is updated. A browser that is
+  remembered isn't asked.
+- **"Forget them", a way that is removed and a manager's reset reach the sessions that are open,** which went on until now:
+  see "What people see". While copies of the old and the new version answer side by side, the old ones let them go on.
+- **Removing any way takes the remembered browsers away,** and not only removing the last one.
+- No table changes, and no setting is new.
+
 ## What people see
 
 **On their Profile**, a section "Two-step sign-in":

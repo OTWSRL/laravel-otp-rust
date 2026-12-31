@@ -20,8 +20,8 @@ Add the crate beside the admin:
 
 ```toml
 [dependencies]
-otwdesign-laravel-admin = "0.2"
-otwdesign-laravel-otp = "0.1"
+otwdesign-laravel-admin = "0.3"
+otwdesign-laravel-otp = "0.2"
 ```
 
 Register the provider after the admin's own, naming the same user type:

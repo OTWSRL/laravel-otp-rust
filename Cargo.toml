@@ -1,11 +1,12 @@
 [package]
 name = "otwdesign-laravel-otp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Two-step sign-in for the WordPress-style admin panel for Laravel Rust: an authenticator app, codes by email, backup codes"
 readme = "README.md"
 license = "GPL-2.0-or-later"
+repository = "https://github.com/OTWSRL/laravel-otp-rust"
 keywords = ["laravel", "admin", "otp", "totp", "2fa"]
 categories = ["authentication", "web-programming"]
 include = ["/src/", "/database/migrations/", "/build.rs", "/README.md", "/LICENSE", "/NOTICE", "!.DS_Store"]
@@ -28,7 +29,7 @@ hmac = "0.13"
 laravel = { package = "laravel-rust", version = "0.7", default-features = false, features = ["database"] }
 # The admin this package adds a step to. Here it is its repository, cloned beside this one; a
 # published crate asks for the version, which cargo puts in the path's place.
-otwdesign-laravel-admin = { version = "0.2.0", path = "../laravel-admin-rust" }
+otwdesign-laravel-admin = { version = "0.3.0", path = "../laravel-admin-rust" }
 # Makes the squares of the picture an authenticator app scans, and nothing that draws them.
 qrcode = { version = "0.15", default-features = false }
 serde = { version = "1", features = ["derive"] }

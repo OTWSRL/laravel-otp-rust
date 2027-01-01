@@ -6,7 +6,8 @@
 # calls is a stand-in that writes down how it was called: once whole and once for each part. What
 # the parts ran together has to be what the whole ran, and each has to ask for the servers that
 # its job in .github/workflows/ci.yml starts, for every one of them and for no other. Then a step is left without a
-# part, and another is added that says none: both have to stop the script before it has run anything.
+# part, and another is added that says none: both have to stop the script before it has run anything. And a server ends
+# while it is asked, by each program that asks one: that has to be the reason the script gives.
 set -eu
 unset CDPATH E2E_DATABASE E2E_DATABASE_URL
 cd "$(dirname "$0")/.."
@@ -19,10 +20,22 @@ cp tests/databases.yml "$work/tests/"
 WORK=$work
 export WORK
 
-# Writes down its name, what it was given and which database it was told, and does nothing.
+# Writes down its name, what it was given and which database it was told, and does nothing. If what it wrote down fits
+# $ASKS, its answer is $SAYS, and the server $ENDS ends: at once, or a moment after an answer that isn't 0.
 cat >"$work/bin/stand-in" <<'STANDIN'
 #!/bin/sh
-printf '%s %s | %s %s %s\n' "$(basename "$0")" "$*" "${E2E_DATABASE:-}" "${OTP_TEST_DATABASE_URL:-}" "${E2E_ENGINES:-}" >>"$WORK/ran"
+line="$(basename "$0") $* | ${E2E_DATABASE:-} ${OTP_TEST_DATABASE_URL:-} ${E2E_ENGINES:-}"
+printf '%s\n' "$line" >>"$WORK/ran"
+if [ -n "${ASKS:-}" ] && printf '%s\n' "$line" | grep -qE "$ASKS"; then
+    [ "$SAYS" -eq 0 ] && when=ended || when=ending
+    echo "$ENDS" >"$WORK/$when"
+    exit "$SAYS"
+fi
+STANDIN
+# That moment is over when somebody has waited for it, and nobody here has to.
+cat >"$work/bin/sleep" <<'STANDIN'
+#!/bin/sh
+[ ! -f "$WORK/ending" ] || mv "$WORK/ending" "$WORK/ended"
 STANDIN
 # The start script refuses what the script checks that it refuses.
 cat >"$work/e2e/serve.sh" <<'STANDIN'
@@ -41,7 +54,8 @@ for word in "$@"; do
     case " $UP " in *" $server "*) ;; *) exit 1 ;; esac
 done
 case "$1" in
-    inspect) echo "running healthy" ;;
+    inspect) if [ "$(cat "$WORK/ended" 2>/dev/null)" = "$server" ]; then echo exited; else echo "running healthy"; fi ;;
+    logs) echo "the last words of $server" ;;
     port) sed -n "/^  $server:\$/,/healthcheck:/s/.*\"\(127.0.0.1:[0-9]*\):$3\".*/\1/p" tests/databases.yml ;;
 esac
 STANDIN
@@ -58,7 +72,7 @@ done
 # Runs the copy with the options given. What it said is in $work/said, the steps it named in
 # $work/steps, and what it ran in $work/ran.
 run() {
-    rm -f "$work/ran" "$work/asked"
+    rm -f "$work/ran" "$work/asked" "$work/ended" "$work/ending"
     : >"$work/ran"
     : >"$work/asked"
     status=0
@@ -100,6 +114,7 @@ for part in $parts; do
         sort -u "$work/$what" >"$work/this"
         ! cmp -s "$work/this" "$work/whole.$what" || fail "the part $part is the whole script"
         cat "$work/this" >>"$work/together.$what"
+        cp "$work/this" "$work/$part.$what"
     done
 done
 for what in steps ran; do
@@ -107,6 +122,32 @@ for what in steps ran; do
     if ! diff "$work/whole.$what" "$work/this" >"$work/said"; then fail "the parts together ran something else than the whole script (<) did"; fi
 done
 
+# A server that ended is the reason, whatever was said by what asked it, and no reason while it stands. Each program that
+# asks a server is known by the server's name or port in what it was given, and tried in the part that runs it.
+export ASKS ENDS SAYS
+port_of() { sed -n "/^  $1:\$/,/healthcheck:/s/.*\"127.0.0.1:\([0-9]*\):.*/\1/p" tests/databases.yml; }
+for part in $parts; do
+    UP=$(starts "$part")
+    for server in $UP; do
+        its=" $server |:$(port_of "$server")/"
+        programs=$(grep -E "$its" "$work/$part.ran" | cut -d' ' -f1 | sort -u)
+        [ -n "$programs" ] || fail "nothing asks $server in the part $part"
+        for program in $programs; do
+            ASKS="^$program.*($its)"
+            for SAYS in 0 7; do
+                ENDS=$server
+                run --part "$part"
+                [ "$status" -eq 1 ] && grep -qx "the last words of $server" "$work/said" &&
+                    grep -q "^The server otp-tests-$server-1 ended while this step ran, and that is why the step failed\." "$work/said" ||
+                    fail "$server ended while $program asked it and said $SAYS, and that isn't the reason"
+            done
+            ENDS=
+            run --part "$part"
+            [ "$status" -eq 7 ] && ! grep -q 'ended while' "$work/said" || fail "$server stands, and $program failed for a reason of its own"
+        done
+    done
+done
+ASKS=
 UP=$all
 
 # What is no part is refused, and so is more than one: the others would be left out without a word.

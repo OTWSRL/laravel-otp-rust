@@ -8,23 +8,23 @@
 # check before a release.
 #
 # ./test-all.sh --part <part> runs one of the parts the whole is in, for where a run may take only so
-# long: rust, postgres, mysql, mariadb and browsers. The three in the middle are the Rust tests and the
-# races on that server, and rust is what else isn't a browser's. It is the whole only when every one has
-# passed on one commit, which is what the last line of each names. `parts_of` below says which step is in
-# which, and `servers_of` which servers a part asks for. On GitHub each is a job of its own.
+# long: rust, postgres, mysql, mysql80, mariadb and browsers. postgres, mysql and mariadb are the Rust tests and the
+# races on that server, mysql80 is the Rust tests on the oldest MySQL, and rust is what else isn't a browser's. It is the
+# whole only when every one has passed on one commit, which is what the last line of each names. `parts_of` below says which
+# step is in which, and `servers_of` which servers a part asks for. On GitHub each is a job of its own.
 #
 # The whole script then checks the package and the example site with the oldest Rust that Cargo.toml promises
 # (tests/oldest-rust.sh), which has to be installed: without it the script stops and says how.
 #
 # It runs the Rust tests and the races on PostgreSQL, MySQL and MariaDB, the
 # Rust tests on PostgreSQL 11 too, which knows less of what a migration and a change ask, and on
-# MariaDB 10.6, the oldest the framework runs on, and the browser tests in Chromium, Firefox and
+# MySQL 8.0.19 and MariaDB 10.6, the oldest the framework runs on, and the browser tests in Chromium, Firefox and
 # WebKit.
 #
 # What it uses, and what it starts and removes:
 # - The servers of tests/databases.yml, the Compose project `otp-tests`: PostgreSQL on 54981 and 11
-#   on 54982, MySQL on 33981, MariaDB on 33982 and 10.6 on 33983, on this machine's own address. They have to be running: this
-#   script says how to start them, and never starts, stops or removes one. On them it makes and drops
+#   on 54982, MySQL on 33981 and 8.0.19 on 33984, MariaDB on 33982 and 10.6 on 33983, on this machine's own address. They
+#   have to be running: this script says how to start them, and never starts, stops or removes one. On them it makes and drops
 #   only its own databases: otp_tests, otp_e2e, and the copies of the first that the framework makes
 #   for tests running at once.
 # - The example site on 127.0.0.1:8981 and 8982, which tests/races.sh and the browser tests start
@@ -40,7 +40,7 @@ cd "$(dirname "$0")"
 # script that has set a trap, and that would look like a run that passed.
 for script in test-all.sh tests/*.sh; do sh -n "$script"; done
 # Each of them is run with --part, and together they are the whole.
-PARTS='rust postgres mysql mariadb browsers'
+PARTS='rust postgres mysql mysql80 mariadb browsers'
 usage() {
     echo "usage: ./test-all.sh [--quick | --part $(printf '%s' "$PARTS" | tr ' ' '|')]" >&2
     exit 2
@@ -66,10 +66,11 @@ parts_of() {
     case "$1" in
         "The start script takes a server's name and no address" | \
             "The lock file holds one version of the framework") echo "$PARTS" ;;
-        "The servers: PostgreSQL, MySQL and MariaDB") echo "rust postgres mysql mariadb" ;;
+        "The servers: PostgreSQL, MySQL and MariaDB") echo "rust postgres mysql mysql80 mariadb" ;;
         "Rust tests on postgres" | "Two copies at the same moment, on postgres") echo postgres ;;
         "Rust tests on mysql" | "Two copies at the same moment, on mysql") echo mysql ;;
         "Rust tests on mariadb" | "Two copies at the same moment, on mariadb") echo mariadb ;;
+        "Rust tests on MySQL 8.0.19") echo mysql80 ;;
         # On SQLite, and on the servers that have no part of their own.
         "Rust: format, lint" | \
             "The oldest Rust that Cargo.toml promises" | \
@@ -83,10 +84,10 @@ parts_of() {
 servers_of() {
     case "$1" in
         rust) echo "postgres11 mariadb106" ;;
-        postgres | mysql | mariadb) echo "$1" ;;
+        postgres | mysql | mysql80 | mariadb) echo "$1" ;;
         # The browser tests run on SQLite.
         browsers) ;;
-        '') echo "postgres postgres11 mysql mariadb mariadb106" ;;
+        '') echo "postgres postgres11 mysql mysql80 mariadb mariadb106" ;;
     esac
 }
 in_a_part() {
@@ -215,6 +216,7 @@ ports_of() {
         postgres) echo "5432 54981" ;;
         postgres11) echo "5432 54982" ;;
         mysql) echo "3306 33981" ;;
+        mysql80) echo "3306 33984" ;;
         mariadb) echo "3306 33982" ;;
         mariadb106) echo "3306 33983" ;;
     esac
@@ -238,6 +240,7 @@ done
 postgres() { docker exec otp-tests-postgres-1 psql -U postgres "$@"; }
 postgres11() { docker exec otp-tests-postgres11-1 psql -U postgres "$@"; }
 mysql() { docker exec otp-tests-mysql-1 mysql -uroot "$@"; }
+mysql80() { docker exec otp-tests-mysql80-1 mysql -uroot "$@"; }
 mariadb() { docker exec otp-tests-mariadb-1 mariadb -uroot "$@"; }
 mariadb106() { docker exec otp-tests-mariadb106-1 mariadb -uroot "$@"; }
 # The copies of the tests' database that the framework makes, by the names it gives them.
@@ -273,11 +276,42 @@ for server in $servers; do
     done
 done
 
+# How a server stands, and since when: the same before a step and after it, unless the server ended in between.
+stands() { docker inspect --format '{{.State.Status}} since {{.State.StartedAt}}' "otp-tests-$1-1" 2>/dev/null || true; }
+# Stops the script if <server> doesn't stand as it did, with that as the reason and the server's last words. What was asked
+# of it from then on says only that a connection was lost, or refused. After a step that failed it is given a moment: a
+# server writes its last words before it is gone.
+still_stands() {
+    [ "$3" -eq 0 ] || sleep 3
+    [ "$(stands "$1")" != "$2" ] || return 0
+    echo >&2
+    docker logs --tail 60 "otp-tests-$1-1" >&2 || true
+    echo "The server otp-tests-$1-1 ended while this step ran, and that is why the step failed. Above are its last words." >&2
+    exit 1
+}
+# Runs what asks a server: <server> <command..>. It ends as the command does, unless the server ended.
+asks() {
+    asked=$1
+    shift
+    began=$(stands "$asked")
+    status=0
+    "$@" || status=$?
+    still_stands "$asked" "$began" "$status"
+    return "$status"
+}
+# The Rust tests on one server: <server> <its address> <what cargo is told besides>.
+tests_on() {
+    on=$1
+    address=$2
+    shift 2
+    asks "$on" env OTP_TEST_DATABASE_URL="$address/otp_tests" cargo test --locked "$@"
+}
+
 while IFS='|' read -r name url <&3; do
     step "Rust tests on $name"
-    if here; then OTP_TEST_DATABASE_URL="$url/otp_tests" cargo test --locked; fi
+    if here; then tests_on "$name" "$url"; fi
     step "Two copies at the same moment, on $name"
-    if here; then ./tests/races.sh "$name"; fi
+    if here; then asks "$name" ./tests/races.sh "$name"; fi
 done 3<<LIST
 postgres|postgres://postgres@127.0.0.1:54981
 mysql|mysql://root@127.0.0.1:33981
@@ -285,10 +319,13 @@ mariadb|mariadb://root@127.0.0.1:33982
 LIST
 
 step "Rust tests on PostgreSQL 11"
-if here; then OTP_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54982/otp_tests cargo test --locked; fi
+if here; then tests_on postgres11 postgres://postgres@127.0.0.1:54982; fi
 
 step "Rust tests on MariaDB 10.6"
-if here; then OTP_TEST_DATABASE_URL=mariadb://root@127.0.0.1:33983/otp_tests cargo test --locked; fi
+if here; then tests_on mariadb106 mariadb://root@127.0.0.1:33983; fi
+
+step "Rust tests on MySQL 8.0.19"
+if here; then tests_on mysql80 mysql://root@127.0.0.1:33984; fi
 
 step "Browser tests in Chromium, Firefox and WebKit"
 if here; then

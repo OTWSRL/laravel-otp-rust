@@ -2768,7 +2768,7 @@ dependencies = [
 
 [[package]]
 name = "otwdesign-laravel-admin"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "form_urlencoded",
  "hmac",
@@ -2791,7 +2791,7 @@ dependencies = [
 
 [[package]]
 name = "otwdesign-laravel-otp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",

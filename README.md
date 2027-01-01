@@ -20,8 +20,8 @@ Add the crate beside the admin:
 
 ```toml
 [dependencies]
-otwdesign-laravel-admin = "0.3"
-otwdesign-laravel-otp = "0.2"
+otwdesign-laravel-admin = "0.4"
+otwdesign-laravel-otp = "0.3"
 ```
 
 Register the provider after the admin's own, naming the same user type:
@@ -77,6 +77,12 @@ if !otwdesign_admin::has_passed_sign_in_step(&request, &me).await? {
 
 [Where a code goes](#where-a-code-goes) says what this package does by itself when a page doesn't ask, and where that
 ends.
+
+## Upgrading from 0.2
+
+- **It needs the admin's 0.4.** Change the lines of all the admin's packages in your `Cargo.toml` at once: each is made for one
+  version of the admin.
+- Nothing else changes: no table, no setting and no screen.
 
 ## Upgrading from 0.1
 
